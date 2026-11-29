@@ -53,7 +53,9 @@ class DecompositionParameters(ParameterLookup):
     presplit_about_axis_n_times: int = 4
     presplit_rectilinear_voxels: bool = False
     presplit_rectilinear_voxels_width: float = 50.0
+    presplit_concentric_off_attempt: bool = True
 
+    _def_presplit_concentric_off_attempt: str = "pre-split: if the concentric pre-split is on, make an extra decomposition attempt with it turned off, after the attempts with the boolean values have failed"
     _def_presplit_pipes: str = (
         "pre-split: use pipe splitting tools for connected cylinders of equal radius"
     )
@@ -501,9 +503,12 @@ class DecompositionParameters(ParameterLookup):
 
     def __post_init__(self) -> None:
         """Initialise the attempt, table row lookup and table titles used for printing."""
-        # index of the decomposition attempt, which selects the value used from
-        # each of the parameters with one value per attempt
+        # index of the decomposition attempt
         self._attempt: int = 0
+
+        # index of the value used from each of the parameters with one value per
+        # attempt, set by for_attempt
+        self._value_index: int = 0
 
         # define sub category string (first word of the parameter name, upper cased)
         self._rows_lookup: dict[str, list[list[Any]]] = {
@@ -541,16 +546,35 @@ class DecompositionParameters(ParameterLookup):
         return self._attempt
 
     @property
-    def n_attempts(self) -> int:
-        """int: Number of decomposition attempts, the length of the longest list."""
+    def n_value_attempts(self) -> int:
+        """int: Number of attempts with the boolean values, the length of the
+        longest list."""
         return max(len(getattr(self, name)) for name in _PER_ATTEMPT_PARAMETERS)
+
+    @property
+    def n_concentric_off_attempts(self) -> int:
+        """int: 1 if an attempt is made with the concentric pre-split turned off,
+        otherwise 0."""
+        return int(
+            bool(self.presplit_concentric_off_attempt)
+            and bool(self.presplit_concentril_2nd_order)
+        )
+
+    @property
+    def n_attempts(self) -> int:
+        """int: Number of decomposition attempts: the attempts with the boolean
+        values, then the attempt with the concentric pre-split turned off (if any)."""
+        return self.n_value_attempts + self.n_concentric_off_attempts
 
     def for_attempt(self, attempt: int) -> DecompositionParameters:
         """Return a copy of the parameters set to a decomposition attempt.
 
-        In the copy, ``bool_common_fuzzy_value`` and the other single value names
-        return the entry of the matching list for this attempt (the last entry of
-        a list shorter than the number of attempts).
+        For the first ``n_value_attempts`` attempts, ``bool_common_fuzzy_value``
+        and the other single value names return the entry of the matching list for
+        this attempt (the last entry of a list shorter than the number of
+        attempts). If ``n_concentric_off_attempts`` is 1, the next attempt uses
+        the values of the first attempt, with ``presplit_concentril_2nd_order``
+        turned off.
 
         Parameters
         ----------
@@ -564,6 +588,13 @@ class DecompositionParameters(ParameterLookup):
         """
         params = copy.deepcopy(self)
         params._attempt = attempt
+        params._value_index = attempt
+
+        # the attempt with the concentric pre-split turned off, after the attempts
+        # with the values
+        if self.n_concentric_off_attempts and attempt >= self.n_value_attempts:
+            params._value_index = 0
+            params.presplit_concentril_2nd_order = False
         return params
 
     def attempt_values(self) -> dict[str, float]:
@@ -572,11 +603,16 @@ class DecompositionParameters(ParameterLookup):
         Returns
         -------
         dict[str, float]
-            e.g. ``{"bool_common_fuzzy_value": 1e-06, ...}``.
+            e.g. ``{"bool_common_fuzzy_value": 1e-06, ...,
+            "presplit_concentril_2nd_order": 1}``.
         """
-        return {
+        values: dict[str, float] = {
             single: getattr(self, single) for single in _PER_ATTEMPT_PARAMETERS.values()
         }
+        values["presplit_concentril_2nd_order"] = int(
+            bool(self.presplit_concentril_2nd_order)
+        )
+        return values
 
     def __getattr__(self, name: str) -> Any:
         """Resolve deprecated upper case parameter names.
@@ -682,7 +718,7 @@ def _current_value_property(values_name: str) -> property:
 
     def getter(self: DecompositionParameters) -> float:
         values = getattr(self, values_name)
-        return values[min(self._attempt, len(values) - 1)]
+        return values[min(self._value_index, len(values) - 1)]
 
     def setter(self: DecompositionParameters, value: float) -> None:
         setattr(self, values_name, [value])

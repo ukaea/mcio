@@ -1002,6 +1002,28 @@ def generate_auxiliary_surfaces_tori_from_ocp_faces(
     if face.Orientation() == TopAbs_FORWARD:
         return []
 
+    # # tori with convex faces can produce erronious surface at the other side of
+    # # the axis for the minor radius. THis case 
+    # if face.Orientation() == TopAbs_FORWARD:
+    #     u_min, u_max, _, _ = _get_uv_bounds_from_ocp_faces(
+    #         faces,
+    #         u_range_max=math.tau,
+    #         v_range_max=math.tau,
+    #         normalise_periodic_boundaries=False,
+    #     )
+    #     TOL_ROUNDING = 1e-4
+    #     if u_max - u_min < math.pi - TOL_ROUNDING:
+    #         centre = surface.Position().Location()
+    #         point_u_mid = surface.Value((u_min + u_max) / 2.0, 0.0)
+    #         # normal points from the face towards the axis, FORWARD keeps the
+    #         # side opposite the normal, i.e. the side the face is on
+    #         normal_dir = gp_Dir(gp_Vec(point_u_mid, centre))
+    #         plane_geom = Geom_Plane(gp_Pln(gp_Ax3(centre, normal_dir)))
+    #         return [[plane_geom, TopAbs_FORWARD]]
+    #     else:
+    #         # case where 
+    #         return []
+
     # set up list to store auxiliary surface
     auxiliary_surfaces: list[list[Any]] = []
 

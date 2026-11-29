@@ -33,7 +33,9 @@ class MCIOUnitTestPerAttemptParameters(unittest.TestCase):
         self.assertEqual(
             params.bool_degenerate_min_area_to_vol_ratio_values, [1e-4, 1e-6, 1e-8]
         )
-        self.assertEqual(params.n_attempts, 3)
+        self.assertEqual(params.n_value_attempts, 3)
+        # plus one attempt with the concentric pre-split turned off
+        self.assertEqual(params.n_attempts, 4)
         self.assertEqual(params.attempt, 0)
 
     def test_defaults_are_not_shared_between_instances(self):
@@ -57,8 +59,10 @@ class MCIOUnitTestPerAttemptParameters(unittest.TestCase):
         self.assertIsNot(copy.bool_common_fuzzy_values, params.bool_common_fuzzy_values)
 
     def test_short_list_repeats_its_last_value(self):
-        params = DecompositionParameters(bool_common_fuzzy_values=[1e-6, 1e-3])
-        self.assertEqual(params.n_attempts, 3)  # set by the longest list
+        params = DecompositionParameters(
+            bool_common_fuzzy_values=[1e-6, 1e-3], presplit_concentric_off_attempt=False
+        )
+        self.assertEqual(params.n_value_attempts, 3)  # set by the longest list
         self.assertEqual(params.for_attempt(2).bool_common_fuzzy_value, 1e-3)
         self.assertEqual(params.for_attempt(9).bool_common_fuzzy_value, 1e-3)
 
@@ -66,13 +70,16 @@ class MCIOUnitTestPerAttemptParameters(unittest.TestCase):
         params = DecompositionParameters()
         for name in PER_ATTEMPT:
             setattr(params, name, [1e-6])
+        self.assertEqual(params.n_value_attempts, 1)
+        params.presplit_concentric_off_attempt = False
         self.assertEqual(params.n_attempts, 1)
 
     def test_attempt_values(self):
         values = DecompositionParameters().for_attempt(1).attempt_values()
         self.assertEqual(values["bool_common_fuzzy_value"], 1e-5)
         self.assertEqual(values["bool_degenerate_min_ab_vol"], 1e-12)
-        self.assertEqual(len(values), 6)
+        self.assertEqual(values["presplit_concentril_2nd_order"], 1)
+        self.assertEqual(len(values), 7)
 
     def test_a_single_number_is_a_list_of_one(self):
         params = DecompositionParameters(bool_cutter_fuzzy_values=1e-5)
@@ -119,7 +126,9 @@ class MCIOUnitTestPerAttemptParameters(unittest.TestCase):
 
 def _box_solid() -> DecompositionSolid:
     solid = BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Solid()
-    return DecompositionSolid(solid, DecompositionParameters(), name="box")
+    # only the attempts with the values, see test_concentricoffattempt for the other
+    params = DecompositionParameters(presplit_concentric_off_attempt=False)
+    return DecompositionSolid(solid, params, name="box")
 
 
 class MCIOUnitTestDecompositionAttempts(unittest.TestCase):
