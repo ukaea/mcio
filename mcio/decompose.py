@@ -79,6 +79,7 @@ from .ocp import (
     count_surface_by_type,
     extract_ocp_shape_type_from_shape,
 )
+from .ocpproperties import _solid_complexity
 from .ocpfilereadwrite import STEPFileReader, STEPFileWriter
 from .parallellogging import (
     configure_worker_logger,
@@ -508,9 +509,15 @@ class Decomposer:
         if not self._serialised:
             self.serialise()
 
-        # pickle the decomposer instance
-        with open(output_path, "wb") as f:
-            pickle.dump(self, f)
+        try:
+            # pickle the decomposer instance
+            with open(output_path, "wb") as f:
+                pickle.dump(self, f)
+        except Exception as e:
+            raise e
+        finally:
+            # de-serialise following dump to bonary
+            self.deserialise()
 
     @classmethod
     def unpickle(cls, input_path: str | pathlib.Path | os.PathLike) -> Decomposer:
@@ -1004,6 +1011,14 @@ class Decomposer:
             # allow parallel logging
             log_queue, listener = start_multiprocess_logging()
 
+            # calculate the estimated complixity, to allow more challenging
+            # solids to be decomposed first. Reducing long waits of solids 
+            # at the end of the stack of decompositions.
+            complexity = [
+                _solid_complexity(decomposition_solid.original_solid)
+                for decomposition_solid in self.decomposition_solids
+            ]
+
             # serialise
             self.serialise()
 
@@ -1017,6 +1032,11 @@ class Decomposer:
                 )
                 for i, decomposition_solid in enumerate(self.decomposition_solids)
             ]
+
+            # sort soldis by complexity, most complex first to reduce processes waiting towards the end of the run
+            enumerated_decomposition_solids.sort(
+                key=lambda task: complexity[task[0]], reverse=True
+            )
 
             def on_failure(
                 i: int, task: Sequence[Any], reason: str
@@ -1051,6 +1071,8 @@ class Decomposer:
             listener.stop()
             restore_main_process_logging()
 
+            # re-order the decomposition solids following sort by complexity
+            results.sort(key=lambda result: result[0])
             self.decomposition_solids = [
                 decomposition_solid for _, decomposition_solid, _ in results
             ]

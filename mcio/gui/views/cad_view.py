@@ -1,0 +1,252 @@
+"""3D view of the CAD model: one merged mesh, so tens of thousands of solids stay
+quick to draw. Isolating, hiding and highlighting work on the solid index of
+each triangle."""
+
+from __future__ import annotations
+
+import numpy as np
+import pyvista as pv
+from PySide6.QtCore import QTimer, Signal
+from PySide6.QtGui import QCursor
+from PySide6.QtWidgets import QVBoxLayout, QWidget
+from pyvistaqt import QtInteractor
+from vtkmodules.vtkRenderingCore import vtkCellPicker
+
+from ..style import HIGHLIGHT_RGB
+from ..tessellate import Mesh
+
+
+class CadView(QWidget):
+    """The 3D CAD view.
+
+    Signals
+    -------
+    solid_picked(int)
+        Solid index of a solid clicked in the view.
+    """
+
+    solid_picked = Signal(int)
+    context_requested = Signal(int, object)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        self.plotter = QtInteractor(self)
+        self.plotter.set_background("#ffffff", top="#dfe7f1")
+        self.plotter.add_axes()
+        self.plotter.enable_anti_aliasing("ssaa")
+        layout.addWidget(self.plotter.interactor, 1)
+
+        self._mesh: Mesh | None = None
+        self._polydata: pv.PolyData | None = None
+        self._colours: np.ndarray | None = None
+        self._visible: np.ndarray | None = None  # bool per solid, None = all
+        self._highlight: list[int] = []
+        self._opacity = 1.0
+        self._section: tuple | None = None
+
+        self._picker = vtkCellPicker()
+        self._picker.SetTolerance(0.0005)
+        self._press_position = None
+        self.plotter.iren.add_observer("LeftButtonPressEvent", self._on_press)
+        self.plotter.iren.add_observer("LeftButtonReleaseEvent", self._on_release)
+        self._right_press_position = None
+        self.plotter.iren.add_observer("RightButtonPressEvent", self._on_right_press)
+        self.plotter.iren.add_observer(
+            "RightButtonReleaseEvent", self._on_right_release
+        )
+
+    # ------------------------------------------------------------------ content
+
+    def set_mesh(self, mesh: Mesh, colours: np.ndarray) -> None:
+        """Show a mesh, coloured per solid."""
+        self._mesh = mesh
+        n = mesh.n_triangles
+        points = mesh.vertices.reshape(-1, 3)
+        faces = np.arange(3 * n, dtype=np.int64).reshape(n, 3)
+        self._polydata = pv.PolyData.from_regular_faces(points, faces)
+        self._polydata.cell_data["sid"] = mesh.solid_ids
+        self._colours = colours
+        self._visible = None
+        self._highlight = []
+        self._redraw(reset_camera=True)
+
+    def set_colours(self, colours: np.ndarray) -> None:
+        self._colours = colours
+        self._redraw()
+
+    def set_visible(self, indices: list[int] | None) -> None:
+        """Show only some solids (None shows all)."""
+        if self._mesh is None:
+            return
+        if indices is None:
+            self._visible = None
+        else:
+            n_solids = int(self._colours.shape[0])
+            visible = np.zeros(n_solids, dtype=bool)
+            visible[np.asarray(indices, dtype=int)] = True
+            self._visible = visible
+        self._redraw()
+
+    def set_highlight(self, indices: list[int]) -> None:
+        self._highlight = list(indices)
+        self._draw_highlight()
+        self.plotter.render()
+
+    def set_opacity(self, opacity: float) -> None:
+        self._opacity = opacity
+        self._redraw()
+
+    def set_section(self, axis: int | None, offset: float = 0.0, bbox=None) -> None:
+        """Draw the slice plane of the CSG view (axis None hides it)."""
+        self._section = None if axis is None else (axis, offset, bbox)
+        self._draw_section()
+        self.plotter.render()
+
+    def fit(self) -> None:
+        self.plotter.reset_camera()
+        self.plotter.render()
+
+    def view_axis(self, axis: int) -> None:
+        """Look along an axis."""
+        [self.plotter.view_yz, self.plotter.view_xz, self.plotter.view_xy][axis]()
+
+    # ----------------------------------------------------------------- drawing
+
+    def _visible_mesh(self) -> pv.DataSet | None:
+        if self._polydata is None:
+            return None
+        if self._visible is None:
+            return self._polydata
+        cells = np.flatnonzero(self._visible[self._mesh.solid_ids])
+        if cells.size == 0:
+            return None
+        return self._polydata.extract_cells(cells)
+
+    def _redraw(self, reset_camera: bool = False) -> None:
+        self.plotter.remove_actor("cad", render=False)
+        mesh = self._visible_mesh()
+        if mesh is not None:
+            mesh.cell_data["rgb"] = self._colours[np.asarray(mesh.cell_data["sid"])]
+            self.plotter.add_mesh(
+                mesh,
+                scalars="rgb",
+                rgb=True,
+                name="cad",
+                opacity=self._opacity,
+                show_scalar_bar=False,
+                pickable=True,
+                lighting=True,
+            )
+        self._draw_highlight()
+        self._draw_section()
+        if reset_camera:
+            self.plotter.reset_camera()
+        self.plotter.render()
+
+    def _draw_highlight(self) -> None:
+        self.plotter.remove_actor("highlight", render=False)
+        if self._polydata is None or not self._highlight:
+            return
+        mask = np.zeros(self._colours.shape[0], dtype=bool)
+        mask[np.asarray(self._highlight, dtype=int)] = True
+        if self._visible is not None:
+            mask &= self._visible
+        cells = np.flatnonzero(mask[self._mesh.solid_ids])
+        if cells.size == 0:
+            return
+        actor = self.plotter.add_mesh(
+            self._polydata.extract_cells(cells),
+            color=[c / 255 for c in HIGHLIGHT_RGB],
+            name="highlight",
+            pickable=False,
+            show_scalar_bar=False,
+        )
+        # draw on top of the coincident triangles of the model
+        mapper = actor.GetMapper()
+        mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(-2.0, -2.0)
+
+    def _draw_section(self) -> None:
+        self.plotter.remove_actor("section", render=False)
+        if self._section is None:
+            return
+        axis, offset, bbox = self._section
+        if bbox is None:
+            return
+        centre = [
+            (bbox[0] + bbox[1]) / 2,
+            (bbox[2] + bbox[3]) / 2,
+            (bbox[4] + bbox[5]) / 2,
+        ]
+        centre[axis] = offset
+        normal = [0.0, 0.0, 0.0]
+        normal[axis] = 1.0
+        sizes = [bbox[1] - bbox[0], bbox[3] - bbox[2], bbox[5] - bbox[4]]
+        size = 1.1 * max(sizes[i] for i in range(3) if i != axis)
+        plane = pv.Plane(center=centre, direction=normal, i_size=size, j_size=size)
+        self.plotter.add_mesh(
+            plane,
+            color="#3b82f6",
+            opacity=0.18,
+            name="section",
+            pickable=False,
+            show_edges=True,
+            edge_color="#2563eb",
+        )
+
+    # ------------------------------------------------------------------ picking
+
+    def _event_position(self) -> tuple[int, int]:
+        # pyvista passes the interactor style, not the interactor, to some
+        # observers, so read the position from the interactor itself
+        return self.plotter.iren.interactor.GetEventPosition()
+
+    def _on_press(self, _obj, _event) -> None:
+        self._press_position = self._event_position()
+
+    def _pick(self, x: int, y: int) -> int:
+        """Solid under a screen position, -1 for none."""
+        if self._picker.Pick(x, y, 0, self.plotter.renderer) == 0:
+            return -1
+        dataset = self._picker.GetDataSet()
+        cell = self._picker.GetCellId()
+        if dataset is None or cell < 0:
+            return -1
+        sid = dataset.GetCellData().GetArray("sid")
+        return -1 if sid is None else int(sid.GetValue(cell))
+
+    def _on_release(self, _obj, _event) -> None:
+        if self._press_position is None:
+            return
+        x0, y0 = self._press_position
+        x1, y1 = self._event_position()
+        self._press_position = None
+        if abs(x1 - x0) > 3 or abs(y1 - y0) > 3:
+            return  # it was a rotation, not a click
+        index = self._pick(x1, y1)
+        if index >= 0:
+            self.solid_picked.emit(index)
+
+    def _on_right_press(self, _obj, _event) -> None:
+        self._right_press_position = self._event_position()
+
+    def _on_right_release(self, _obj, _event) -> None:
+        if self._right_press_position is None:
+            return
+        x0, y0 = self._right_press_position
+        x1, y1 = self._event_position()
+        self._right_press_position = None
+        if abs(x1 - x0) > 3 or abs(y1 - y0) > 3:
+            return  # it was a zoom, not a click
+        index = self._pick(x1, y1)
+        pos = QCursor.pos()
+        # show the menu once VTK has finished with the mouse event
+        QTimer.singleShot(0, lambda: self.context_requested.emit(index, pos))
+
+    def close(self) -> bool:
+        self.plotter.close()
+        return super().close()
