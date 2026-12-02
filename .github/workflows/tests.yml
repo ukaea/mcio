@@ -20,6 +20,8 @@ env:
   COVERAGE_PYTHON: "3.13"
   # fail the run (rather than skip the openmc tests) if openmc fails to install or import
   MCIO_REQUIRE_OPENMC: "1"
+  # the GUI tests need no display: Qt draws offscreen
+  QT_QPA_PLATFORM: offscreen
 
 jobs:
   pytest:
@@ -38,6 +40,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+
+      # PySide6 and vtk (the GUI tests) load these system libraries, which the runner lacks
+      - name: Install Qt system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 \
+            libfontconfig1 libglib2.0-0 libxrender1
 
       - name: Install package with dev dependencies
         run: pip install .[dev] "$OPENMC_SPEC"

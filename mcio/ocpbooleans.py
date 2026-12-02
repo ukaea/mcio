@@ -71,12 +71,12 @@ try:
         TopAbs_WIRE,
     )
     from OCP.TopoDS import (
-        TopoDS,
         TopoDS_CompSolid,
         TopoDS_Face,
         TopoDS_Shape,
         TopoDS_Solid,
     )
+    from mcio.ocpcompat import bnd_box_limits, topods_cast
 
     TOP_ABS_SHAPES: tuple[TopAbs_ShapeEnum, ...] = (
         TopAbs_COMPOUND,
@@ -93,14 +93,14 @@ try:
     TOPODS_CAST_METHODS: dict[
         TopAbs_ShapeEnum, Callable[[TopoDS_Shape], TopoDS_Shape]
     ] = {
-        TopAbs_COMPOUND: TopoDS.Compound_s,
-        TopAbs_COMPSOLID: TopoDS.CompSolid_s,
-        TopAbs_SOLID: TopoDS.Solid_s,
-        TopAbs_SHELL: TopoDS.Shell_s,
-        TopAbs_FACE: TopoDS.Face_s,
-        TopAbs_WIRE: TopoDS.Wire_s,
-        TopAbs_EDGE: TopoDS.Edge_s,
-        TopAbs_VERTEX: TopoDS.Vertex_s,
+        TopAbs_COMPOUND: topods_cast.Compound,
+        TopAbs_COMPSOLID: topods_cast.CompSolid,
+        TopAbs_SOLID: topods_cast.Solid,
+        TopAbs_SHELL: topods_cast.Shell,
+        TopAbs_FACE: topods_cast.Face,
+        TopAbs_WIRE: topods_cast.Wire,
+        TopAbs_EDGE: topods_cast.Edge,
+        TopAbs_VERTEX: topods_cast.Vertex,
         TopAbs_SHAPE: lambda shape: shape,
     }
 
@@ -812,7 +812,7 @@ def _fuse_ocp_solid(
 
     # return the shape cast to a solid
     # print(type(bop.Shape()))
-    # shape_as_solid = TopoDS.Solid_s(bop.Shape())
+    # shape_as_solid = topods_cast.Solid(bop.Shape())
 
     return downcast_ocp_shape(bop.Shape())
 
@@ -1101,7 +1101,7 @@ def _solid_behind_planar_face(
     # precise extents of the solid in that frame
     box = Bnd_Box()
     BRepBndLib.AddOptimal_s(solid_local, box, False, False)
-    x_min, y_min, z_min, x_max, y_max, z_max = box.Get()
+    x_min, y_min, z_min, x_max, y_max, z_max = bnd_box_limits(box)
     size = max(x_max - x_min, y_max - y_min, z_max - z_min, 1.0)
 
     return z_max <= rel_tol * size
@@ -1382,7 +1382,7 @@ def generate_ocp_half_space_from_face(
                 logger.info(op_func)
 
                 decom_params_LOWER_FUZZY = copy.deepcopy(decom_params)
-                decom_params_LOWER_FUZZY.bool_common_fuzzy_value = 1e-12
+                decom_params_LOWER_FUZZY.bool_common_fuzzy_values = [1e-12]
 
                 half_space_solids = op_func(
                     bounding_box_solid,
@@ -1398,7 +1398,7 @@ def generate_ocp_half_space_from_face(
                 )
 
                 if vol_bounding_box == vol_half_space or vol_half_space == 0:
-                    # try rotatin gthe cylinder
+                    # try rotatin gthe cylinder to avoil coincident seams
                     rotation_angle = math.radians(7.3)  # Avoid 0, 45, 90
                     trsf = gp_Trsf()
                     trsf.SetRotation(gp_Ax1(axial_midpoint, direction), rotation_angle)

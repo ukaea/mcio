@@ -8,6 +8,7 @@ assemblies via :class:`STEPFileWriter`, and exporting STL meshes.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -59,7 +60,7 @@ try:
     from OCP.StlAPI import StlAPI_Writer
     from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
     from OCP.TDataStd import TDataStd_Name
-    from OCP.TDF import TDF_Label, TDF_LabelSequence
+    from OCP.TDF import TDF_Label
     from OCP.TDocStd import TDocStd_Document
     from OCP.TopAbs import (
         TopAbs_COMPOUND,
@@ -75,18 +76,21 @@ try:
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import (
-        TopoDS,
         TopoDS_Compound,
         TopoDS_Face,
         TopoDS_Shape,
         TopoDS_Solid,
+    )
+    from mcio.ocpcompat import (
+        TDF_LabelSequence,
+        XCAFPrs_IndexedDataMapOfShapeStyle,
+        topods_cast,
     )
     from OCP.XCAFApp import XCAFApp_Application
     from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_DocumentTool
     from OCP.XCAFPrs import (
         XCAFPrs_DocumentExplorer,
         XCAFPrs_DocumentExplorerFlags_None,
-        XCAFPrs_IndexedDataMapOfShapeStyle,
         XCAFPrs_Style,
     )
 
@@ -103,14 +107,14 @@ try:
     )
 
     TOPODS_CAST_METHODS: dict[TopAbs_ShapeEnum, Callable[[TopoDS_Shape], Any]] = {
-        TopAbs_COMPOUND: TopoDS.Compound_s,
-        TopAbs_COMPSOLID: TopoDS.CompSolid_s,
-        TopAbs_SOLID: TopoDS.Solid_s,
-        TopAbs_SHELL: TopoDS.Shell_s,
-        TopAbs_FACE: TopoDS.Face_s,
-        TopAbs_WIRE: TopoDS.Wire_s,
-        TopAbs_EDGE: TopoDS.Edge_s,
-        TopAbs_VERTEX: TopoDS.Vertex_s,
+        TopAbs_COMPOUND: topods_cast.Compound,
+        TopAbs_COMPSOLID: topods_cast.CompSolid,
+        TopAbs_SOLID: topods_cast.Solid,
+        TopAbs_SHELL: topods_cast.Shell,
+        TopAbs_FACE: topods_cast.Face,
+        TopAbs_WIRE: topods_cast.Wire,
+        TopAbs_EDGE: topods_cast.Edge,
+        TopAbs_VERTEX: topods_cast.Vertex,
         TopAbs_SHAPE: lambda shape: shape,
     }
 
@@ -1072,17 +1076,54 @@ def downcast_ocp_shape(shape: TopoDS_Shape) -> TopoDS_Shape:
     casting_method_loopuk: dict[
         TopAbs_ShapeEnum, Callable[[TopoDS_Shape], TopoDS_Shape]
     ] = {
-        TopAbs_COMPOUND: TopoDS.Compound_s,
-        TopAbs_COMPSOLID: TopoDS.CompSolid_s,
-        TopAbs_SOLID: TopoDS.Solid_s,
-        TopAbs_SHELL: TopoDS.Shell_s,
-        TopAbs_FACE: TopoDS.Face_s,
-        TopAbs_WIRE: TopoDS.Wire_s,
-        TopAbs_EDGE: TopoDS.Edge_s,
-        TopAbs_VERTEX: TopoDS.Vertex_s,
+        TopAbs_COMPOUND: topods_cast.Compound,
+        TopAbs_COMPSOLID: topods_cast.CompSolid,
+        TopAbs_SOLID: topods_cast.Solid,
+        TopAbs_SHELL: topods_cast.Shell,
+        TopAbs_FACE: topods_cast.Face,
+        TopAbs_WIRE: topods_cast.Wire,
+        TopAbs_EDGE: topods_cast.Edge,
+        TopAbs_VERTEX: topods_cast.Vertex,
     }
 
     return casting_method_loopuk[shape.ShapeType()](shape)
+
+
+#: STEP length unit names accepted by the ``write.step.unit`` writer setting, with
+#: their length in metres
+_STEP_UNITS_IN_METRES: dict[str, float] = {
+    "UM": 1e-6,
+    "MM": 1e-3,
+    "CM": 1e-2,
+    "M": 1.0,
+    "KM": 1e3,
+    "INCH": 0.0254,
+    "FT": 0.3048,
+}
+
+
+def _step_unit_name(unit_in_metres: float) -> str:
+    """Return the STEP writer unit name for a length unit.
+
+    Parameters
+    ----------
+    unit_in_metres : float
+        Length of the unit in metres, e.g. 0.01 for cm.
+
+    Returns
+    -------
+    str
+        e.g. ``"CM"``. ``"MM"`` (the STEP writer default) with a warning if the unit
+        is not one the STEP writer accepts.
+    """
+    for name, metres in _STEP_UNITS_IN_METRES.items():
+        if math.isclose(unit_in_metres, metres, rel_tol=1e-9):
+            return name
+    logger.warning(
+        f"document unit of {unit_in_metres} m cannot be written to STEP files, "
+        + "writing in mm"
+    )
+    return "MM"
 
 
 class STEPFileWriter:
@@ -1293,6 +1334,12 @@ class STEPFileWriter:
         Interface_Static.SetIVal_s("write.stepcaf.subshapes.name", 1)
         Interface_Static.SetCVal_s("write.step.schema", "AP214IS")
 
+        # write the file in the document unit (cm by default), as the STEP writer
+        # otherwise converts to its own default unit, mm
+        Interface_Static.SetCVal_s(
+            "write.step.unit", _step_unit_name(self.decom_params.doc_unit_in_metres)
+        )
+
         # set up writer and set modes
         writer: STEPCAFControl_Writer = STEPCAFControl_Writer()
         XCAFDoc_DocumentTool.SetLengthUnit_s(
@@ -1334,11 +1381,11 @@ def _get_ocp_surface_from_ocp_face(
         The face's surface.
     """
     # extract surface from face
-    surface: Geom_Surface = BRep_Tool.Surface_s(TopoDS.Face_s(face))
+    surface: Geom_Surface = BRep_Tool.Surface_s(topods_cast.Face(face))
 
     # check if it's Geom_RectangularTrimmedSurface
     if remove_trimmed_surface and isinstance(surface, Geom_RectangularTrimmedSurface):
-        surface = BRep_Tool.Surface_s(TopoDS.Face_s(face)).BasisSurface()
+        surface = BRep_Tool.Surface_s(topods_cast.Face(face)).BasisSurface()
 
     # return surface
     return surface
