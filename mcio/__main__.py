@@ -2,7 +2,7 @@
 called from the command line.
 
 Run as ``python -m mcio <command> ...``; sub-commands are ``decompose``,
-``lost_particles``, ``analysis`` and ``stochastic_mcnp``. Heavy imports (OCP,
+``lost_particles``, ``analysis``, ``mcio_gui`` and ``stochastic_mcnp``. Heavy imports (OCP,
 rich, mcio submodules) are deferred until after argument parsing, inside the
 ``__main__`` block, and the command functions rely on those module globals.
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
 
 
 def run_decompose(args: argparse.Namespace) -> None:
@@ -41,6 +42,9 @@ def run_decompose(args: argparse.Namespace) -> None:
     # read decompose params from json file
     if args.read_decompose_parameters:
         decom_params = DecompositionParameters.read(args.read_decompose_parameters)
+
+    # record time taken
+    time_start = time.time()
 
     decomposer = mcio.decompose.Decomposer(
         step_file_paths=args.input,
@@ -180,6 +184,7 @@ def run_decompose(args: argparse.Namespace) -> None:
         decomposer.model.mcnp.xsdir = args.xsdir_advantg
         decomposer.model.write_mcnp(args.output_mcnp_advantg)
 
+    print(f'total time taken: {time.time() - time_start:.1f} seconds')
 
 def lost_particle(args: argparse.Namespace) -> None:
     """Convert lost particles from an MCNP output file to CAD.
@@ -209,6 +214,30 @@ def run_analysis(args: argparse.Namespace) -> None:
     """
     decomposer = Decomposer(args.input)
     print(decomposer.analysis)
+
+
+def run_gui(args: argparse.Namespace) -> None:
+    """Open the STEP files in the MCIO GUI, as one model, with the materials of
+    a json if one is given.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed arguments of the ``mcio_gui`` sub-command.
+    """
+    missing = [path for path in args.input if not os.path.exists(path)]
+    if missing:
+        raise SystemExit("STEP file not found: " + ", ".join(missing))
+    if args.materials and not os.path.exists(args.materials):
+        raise SystemExit(f"materials json not found: {args.materials}")
+    try:
+        from .gui.app import main as gui_main
+    except ModuleNotFoundError as e:
+        raise SystemExit(
+            f"the MCIO GUI needs {e.name}, install the GUI packages with "
+            + "pip install mcio[gui]"
+        ) from e
+    raise SystemExit(gui_main(args.input, args.materials))
 
 
 def stochastic_mcnp(args: argparse.Namespace) -> None:
@@ -402,6 +431,29 @@ def main() -> argparse.Namespace | None:
         "--input", "-i", nargs="+", required=True, help="input step file"
     )
 
+    # sub_parser - mcio_gui
+    gui_help_msg = (
+        "open step files in the gui, decompose them and check the csg, e.g. "
+        + "python -m mcio mcio_gui -i model.stp added_component.stp "
+        + "-m materials.json"
+    )
+    gui = subparsers.add_parser("mcio_gui", help=gui_help_msg)
+    gui.add_argument(
+        "--input",
+        "-i",
+        nargs="*",
+        default=[],
+        help="step files, opened together as one model",
+    )
+    gui.add_argument(
+        "--materials",
+        "-m",
+        default=None,
+        type=str,
+        help="assign materials from a json file, by rgb or _Mn_ labels, as "
+        + "decompose -m does",
+    )
+
     # sub parser - MCNP stochastic volume checks
     stochastic_mcnp_vol_msg = (
         "plotting for stochastic volume check, e.g. --model model_1.i"
@@ -444,6 +496,7 @@ if __name__ == "__main__":
         "lost_particles": lost_particle,
         "analysis": run_analysis,
         "decompose": run_decompose,
+        "mcio_gui": run_gui,
         "stochastic_mcnp": stochastic_mcnp,
     }
 

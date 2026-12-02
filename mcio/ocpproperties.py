@@ -1339,3 +1339,7 @@ def rotation_matrix_from_ocp_vectors(vec_1: gp_Vec, vec_2: gp_Vec) -> np.ndarray
     # logger.debug(f'r[0,2] = {matrix_rotation[2, 2]}')
 
     return matrix_rotation
+
+def _solid_complexity(solid: TopoDS_Solid) -> int:
+    """Rough cost of decomposing a solid, for running the hardest first."""
+    return len(extract_ocp_shape_type_from_shape(solid, TopAbs_FACE))

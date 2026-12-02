@@ -8,6 +8,7 @@ assemblies via :class:`STEPFileWriter`, and exporting STL meshes.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -1088,6 +1089,43 @@ def downcast_ocp_shape(shape: TopoDS_Shape) -> TopoDS_Shape:
     return casting_method_loopuk[shape.ShapeType()](shape)
 
 
+#: STEP length unit names accepted by the ``write.step.unit`` writer setting, with
+#: their length in metres
+_STEP_UNITS_IN_METRES: dict[str, float] = {
+    "UM": 1e-6,
+    "MM": 1e-3,
+    "CM": 1e-2,
+    "M": 1.0,
+    "KM": 1e3,
+    "INCH": 0.0254,
+    "FT": 0.3048,
+}
+
+
+def _step_unit_name(unit_in_metres: float) -> str:
+    """Return the STEP writer unit name for a length unit.
+
+    Parameters
+    ----------
+    unit_in_metres : float
+        Length of the unit in metres, e.g. 0.01 for cm.
+
+    Returns
+    -------
+    str
+        e.g. ``"CM"``. ``"MM"`` (the STEP writer default) with a warning if the unit
+        is not one the STEP writer accepts.
+    """
+    for name, metres in _STEP_UNITS_IN_METRES.items():
+        if math.isclose(unit_in_metres, metres, rel_tol=1e-9):
+            return name
+    logger.warning(
+        f"document unit of {unit_in_metres} m cannot be written to STEP files, "
+        + "writing in mm"
+    )
+    return "MM"
+
+
 class STEPFileWriter:
     """Build an XCAF assembly of named, coloured solids and write it to STEP.
 
@@ -1295,6 +1333,12 @@ class STEPFileWriter:
         STEPCAFControl_Controller.Init_s()
         Interface_Static.SetIVal_s("write.stepcaf.subshapes.name", 1)
         Interface_Static.SetCVal_s("write.step.schema", "AP214IS")
+
+        # write the file in the document unit (cm by default), as the STEP writer
+        # otherwise converts to its own default unit, mm
+        Interface_Static.SetCVal_s(
+            "write.step.unit", _step_unit_name(self.decom_params.doc_unit_in_metres)
+        )
 
         # set up writer and set modes
         writer: STEPCAFControl_Writer = STEPCAFControl_Writer()
