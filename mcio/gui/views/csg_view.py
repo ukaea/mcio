@@ -28,6 +28,7 @@ from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 from ..csgeval import CSGEvaluator, UnsupportedSurfaceError
 from ..labels import Label, cell_labels, surface_labels
 from ..outline import mesh_outline
+from .tally_slice import TallySliceLines
 from ..session import VOID_GRAVEYARD, Session
 from ..slice import (
     AXIS_NAMES,
@@ -220,6 +221,8 @@ class CsgView(QWidget):
         self.void_line_item.setZValue(5.5)
         self.plot.addItem(self.void_line_item)
         self._label_items: list[pg.TextItem] = []
+        # mesh tallies cut by the slice plane
+        self.tally_lines = TallySliceLines(self.plot)
 
         self.session: Session | None = None
         self.options = SliceOptions()

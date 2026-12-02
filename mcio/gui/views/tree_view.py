@@ -342,6 +342,20 @@ class StructureTree(QWidget):
                     out.update(node.solid_indices())
         return sorted(out)
 
+    def selected_labels(self) -> list[str]:
+        """Names of the selected solids and assemblies, as the tally json labels
+        them (each once, in tree order)."""
+        labels: list[str] = []
+        for proxy_index in self.view.selectionModel().selectedRows(0):
+            item = self.model.itemFromIndex(self.proxy.mapToSource(proxy_index))
+            if item is None:
+                continue
+            node = item.data(NODE_ROLE)
+            name = node.name if node is not None else item.text()
+            if name and name not in labels:
+                labels.append(name)
+        return labels
+
     def _on_selection(self, *_) -> None:
         if not self._blocked:
             self.selection_changed.emit(self.selected_indices())

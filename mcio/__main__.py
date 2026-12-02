@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
 
 
 def run_decompose(args: argparse.Namespace) -> None:
@@ -41,6 +42,9 @@ def run_decompose(args: argparse.Namespace) -> None:
     # read decompose params from json file
     if args.read_decompose_parameters:
         decom_params = DecompositionParameters.read(args.read_decompose_parameters)
+
+    # record time taken
+    time_start = time.time()
 
     decomposer = mcio.decompose.Decomposer(
         step_file_paths=args.input,
@@ -180,6 +184,7 @@ def run_decompose(args: argparse.Namespace) -> None:
         decomposer.model.mcnp.xsdir = args.xsdir_advantg
         decomposer.model.write_mcnp(args.output_mcnp_advantg)
 
+    print(f'total time taken: {time.time() - time_start:.1f} seconds')
 
 def lost_particle(args: argparse.Namespace) -> None:
     """Convert lost particles from an MCNP output file to CAD.

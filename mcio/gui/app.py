@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -44,6 +45,7 @@ from .session import (
     cache_is_valid,
 )
 from .style import STATUS_COLOURS, STYLE_SHEET, glyph_icon
+from .tallies import ADDABLE_TYPES, TALLY_TYPES
 from .views.cad_panel import MODE_2D, MODE_3D, CadPanel
 from .views.cell_card import CellCardView
 from .views.csg_view import CsgView
@@ -51,6 +53,8 @@ from .views.inspector import Inspector
 from .views.jobs import WorkerJob
 from .views.material_dialog import MaterialDialog
 from .views.params_dialog import ParametersDialog
+from .views.tally_panel import TallyPanel
+from .views.progress_dialog import ProgressDialog, format_seconds
 from .views.tree_view import StructureTree
 
 SLIDER_STEPS = 1000
@@ -93,8 +97,14 @@ class MainWindow(QMainWindow):
         # the 2D CAD view only leads once it has been given the CSG view's range
         self._cad2d_synced = False
         self.cell_card = CellCardView()
+        self.tally_panel = TallyPanel()
+        # the left panel switches between the structure tree and the tallies
+        self.left_tabs = QTabWidget()
+        self.left_tabs.setObjectName("bottomTabs")
+        self.left_tabs.addTab(self.tree, "Structure")
+        self.left_tabs.addTab(self.tally_panel, "Tallies")
         left = QSplitter(Qt.Vertical)
-        left.addWidget(_panel(self.tree))
+        left.addWidget(_panel(self.left_tabs))
         left.addWidget(_panel(self.cell_card))
         left.setSizes([520, 200])
         left.setChildrenCollapsible(False)
@@ -140,6 +150,9 @@ class MainWindow(QMainWindow):
         self._set_enabled(False)
 
         self._job_started = 0.0
+        # the progress window of a decomposition, while it runs or shows the time
+        self.job_dialog: ProgressDialog | None = None
+        self._progress_lines: list[str] = []
         self._elapsed = QTimer(self)
         self._elapsed.setInterval(1000)
         self._elapsed.timeout.connect(self._tick)
@@ -167,6 +180,12 @@ class MainWindow(QMainWindow):
         )
         self.material_menu = QMenu("Material", self)
         self.material_menu.aboutToShow.connect(self._fill_material_menu)
+        self.tally_menu = QMenu("Add tally", self)
+        for tally_type in ADDABLE_TYPES:
+            self.tally_menu.addAction(
+                f"{TALLY_TYPES[tally_type]}…",
+                lambda t=tally_type: self.add_tally_for_selection(t),
+            )
         self._context_actions = [
             self.act_isolate,
             self.act_hide,
@@ -176,6 +195,7 @@ class MainWindow(QMainWindow):
             self.act_clear,
             None,
             self.material_menu,
+            self.tally_menu,
             None,
             self.act_fit_sel,
             self.act_export,
@@ -228,6 +248,23 @@ class MainWindow(QMainWindow):
                 self.edit_material,
                 "Choose the material of the selected solids, or change its "
                 "density or composition (right click a solid for the same)",
+            )
+        )
+        g = page.add_group("Tallies")
+        g.add_button(
+            "Load\ntallies",
+            glyph_icon("Σ", "#0082ca"),
+            lambda: self.load_tallies(),
+            "Load a tally json, as mcio decompose -t reads, and show the tallies "
+            "over the model",
+        )
+        track(
+            g.add_button(
+                "Add\ntally",
+                glyph_icon("+", "#0082ca"),
+                self.add_tally_for_selection,
+                "Add a tally for the selected solids or assemblies (right click "
+                "a solid or assembly for the same). The Tallies tab lists them",
             )
         )
         g = page.add_group("Export")
@@ -578,6 +615,8 @@ class MainWindow(QMainWindow):
     def _connect(self) -> None:
         self.tree.selection_changed.connect(self.on_selection)
         self.tree.visibility_changed.connect(self._apply_visible)
+        self.tally_panel.changed.connect(self._tallies_changed)
+        self.tally_panel.message.connect(self._log)
         self.cad.solid_picked.connect(lambda i: self.tree.select_solids([i]))
         self.csg.solid_clicked.connect(self._on_csg_click)
         self.csg.status.connect(self.status_text.setText)
@@ -661,6 +700,7 @@ class MainWindow(QMainWindow):
         self.tree.set_session(session)
         colours = self._colours()
         self.cad.set_mesh(mesh, colours)
+        self.tally_panel.set_session(session)
         self.cad2d.set_session(session, colours)
         self.csg.set_session(session, colours)
         self.cad2d.set_plane(self.csg.axis, self.csg.offset)
@@ -670,6 +710,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self.fit_all)
         self._sync_offset_controls()
         self._update_section()
+        self._update_slice_tallies()
         self._set_enabled(True)
         self._update_summary()
         self._log(
@@ -749,6 +790,34 @@ class MainWindow(QMainWindow):
         self.act_show_in_tree.setEnabled(bool(self.selected))
         menu.exec(pos)
         self.act_show_in_tree.setEnabled(True)
+
+    # --------------------------------------------------------------- tallies
+
+    def _tallies_changed(self) -> None:
+        """Draw the tallies shown over the 3D model and on the 2D slices."""
+        self.cad.set_tally_overlays(self.tally_panel.overlays())
+        self._update_slice_tallies()
+
+    def _update_slice_tallies(self) -> None:
+        """Draw the mesh tallies cut by the slice plane on both 2D views."""
+        overlays = self.tally_panel.overlays() if self.session is not None else []
+        for view in (self.csg, self.cad2d):
+            view.tally_lines.set(overlays, self.csg.axis, self.csg.offset)
+
+    def load_tallies(self, path: str | None = None) -> None:
+        """Add the tallies of a tally json (asks for the file if no path is
+        given) and show them in the Tallies tab."""
+        self.tally_panel.load_dialog(path)
+        if self.tally_panel.specs:
+            self.left_tabs.setCurrentWidget(self.tally_panel)
+
+    def add_tally_for_selection(self, tally_type: str = "fluencemeshtally") -> None:
+        """Add a tally of a type for the selected solids and assemblies, one for
+        each, labelled with its name in the structure tree."""
+        labels = self.tree.selected_labels()
+        if not isinstance(tally_type, str):
+            tally_type = "fluencemeshtally"
+        self.tally_panel.add_dialog(tally_type, labels)
 
     # ------------------------------------------------------------- materials
 
@@ -990,6 +1059,7 @@ class MainWindow(QMainWindow):
         self.csg.set_plane(axis, offset)
         self.cad2d.set_plane(axis, offset)
         self.cad_panel.update_title()
+        self._update_slice_tallies()
 
     def _set_offset(self, offset: float) -> None:
         self._set_plane(self.csg.axis, offset)
@@ -1147,6 +1217,12 @@ class MainWindow(QMainWindow):
         indices_path.write_text(json.dumps(sorted(set(indices))))
         cores = self.cores.value()
         self._log(f"decomposing {len(indices)} solids on {cores} cores")
+        n = len(set(indices))
+        self._open_progress(
+            f"Decomposing {n} solid{'s' if n != 1 else ''} on "
+            f"{min(cores, n)} core{'s' if min(cores, n) != 1 else ''}"
+            + (", then generating the void" if then_void else "")
+        )
         self._run_job(
             [
                 "decompose",
@@ -1178,11 +1254,28 @@ class MainWindow(QMainWindow):
         )
         if self.selected:
             self.inspector.show_selection(self.session, self.selected)
+        # the outcome of this run, for the progress window
+        counts: dict[str, int] = {}
+        for i in indices:
+            status = self.session.status(i)
+            counts[status] = counts.get(status, 0) + 1
+        self._progress_lines = [
+            f"{len(indices)} solids decomposed: "
+            + ", ".join(f"{n} {s}" for s, n in counts.items())
+        ]
         if then_void:
             # once this job has finished
-            QTimer.singleShot(0, lambda: self.generate_void(ask=False))
+            QTimer.singleShot(0, self._void_after_decompose)
         else:
             self._warn_void_out_of_date()
+            self._complete_progress(True)
+
+    def _void_after_decompose(self) -> None:
+        self.generate_void(ask=False)
+        if self.job_dialog is not None and self.job_dialog.phase is None:
+            # the void was not started (nothing decomposed)
+            self._progress_lines.append("the void was not generated")
+            self._complete_progress(True)
 
     def _warn_void_out_of_date(self) -> None:
         if self.session.void is not None and not self.session.void_is_current():
@@ -1248,6 +1341,11 @@ class MainWindow(QMainWindow):
         self._options_changed()
         self.csg.results_changed()
         self.cell_card.show_cells(self.session, self.selected)
+        self._progress_lines.append(
+            f"void: {self.session.n_void} cells around "
+            f"{len(self.session.void.indices)} solids"
+        )
+        self._complete_progress(True)
 
     def clear_selected_results(self) -> None:
         if self.session is not None and self.selected:
@@ -1394,6 +1492,27 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ jobs
 
+    def _open_progress(self, heading: str) -> None:
+        """Show a progress window for the jobs that follow, until
+        ``_complete_progress``."""
+        if self.job_dialog is not None:
+            self.job_dialog.close()
+            self.job_dialog.deleteLater()
+        self._progress_lines = []
+        self.job_dialog = ProgressDialog(heading, self)
+        self.job_dialog.setWindowIcon(self.windowIcon())
+        self.job_dialog.stop_requested.connect(self.stop_job)
+        self.job_dialog.show()
+
+    def _complete_progress(self, ok: bool) -> None:
+        """Show the time taken in the progress window, if there is one."""
+        dialog = self.job_dialog
+        if dialog is None or dialog.finished:
+            return
+        dialog.complete(ok, self._progress_lines)
+        if ok:
+            self._log(f"finished in {format_seconds(time.time() - dialog.started)}")
+
     def _run_job(
         self, args: list[str], cwd: os.PathLike, title: str, on_success
     ) -> None:
@@ -1402,6 +1521,11 @@ class MainWindow(QMainWindow):
         job.log.connect(self._log)
         job.stage.connect(lambda s: self.status_text.setText(f"{title}: {s}"))
         job.progress.connect(self._job_progress)
+        dialog = self.job_dialog
+        if dialog is not None and not dialog.finished:
+            dialog.start_phase(title)
+            job.stage.connect(dialog.set_stage)
+            job.progress.connect(dialog.set_progress)
         job.finished.connect(
             lambda ok, value: self._job_finished(ok, value, title, on_success)
         )
@@ -1430,16 +1554,25 @@ class MainWindow(QMainWindow):
         self.progress.hide()
         self.stop_button.setEnabled(False)
         elapsed = time.time() - self._job_started
+        dialog = self.job_dialog
+        if dialog is not None and not dialog.finished:
+            dialog.end_phase()
         if ok:
             self.status_text.setText(f"{title} finished in {elapsed:.0f} s")
             try:
                 on_success(value)
             except Exception as e:  # noqa: BLE001 - shown to the user
+                self._progress_lines.append(f"{title} failed: {e}")
+                self._complete_progress(False)
                 QMessageBox.critical(
                     self, f"{title} failed", f"{type(e).__name__}: {e}"
                 )
         else:
             self.status_text.setText(f"{title} failed: {value}")
+            self._progress_lines.append(
+                f"{title} stopped" if value == "stopped" else f"{title} failed"
+            )
+            self._complete_progress(False)
             if value != "stopped":
                 QMessageBox.warning(
                     self, f"{title} failed", f"{value}\n\nSee the log for details."
@@ -1471,16 +1604,24 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-def main(step_paths: list[str] | None = None, materials_path: str | None = None) -> int:
+def main(
+    step_paths: list[str] | None = None,
+    materials_path: str | None = None,
+    tallies_path: str | None = None,
+) -> int:
     """Start the GUI, opening the STEP files given as one model.
 
     Parameters
     ----------
     step_paths : list[str] | None, optional
-        STEP files to open, by default the command line arguments.
+        STEP files to open, by default the command line arguments
+        (``python -m mcio.gui model.stp -m materials.json -t tallies.json``).
     materials_path : str | None, optional
         Materials json to assign to the solids once the model is open, by
         default none.
+    tallies_path : str | None, optional
+        Tally json (as ``mcio decompose -t``) to show over the model, by default
+        none.
 
     Returns
     -------
@@ -1488,7 +1629,14 @@ def main(step_paths: list[str] | None = None, materials_path: str | None = None)
         Exit code of the Qt application.
     """
     if step_paths is None:
-        step_paths = sys.argv[1:]
+        parser = argparse.ArgumentParser(prog="python -m mcio.gui")
+        parser.add_argument("step_files", nargs="*", help="STEP files, one model")
+        parser.add_argument("--materials", "-m", default=None, help="materials json")
+        parser.add_argument("--tallies", "-t", default=None, help="tally json")
+        args = parser.parse_args()
+        step_paths = args.step_files
+        materials_path = materials_path or args.materials
+        tallies_path = tallies_path or args.tallies
     app = QApplication.instance() or QApplication(sys.argv[:1])
     if sys.platform == "win32":
         # its own taskbar entry and icon, rather than Python's
@@ -1502,6 +1650,8 @@ def main(step_paths: list[str] | None = None, materials_path: str | None = None)
     window.show()
     if materials_path:
         window.pending_materials = str(Path(materials_path).absolute())
+    if tallies_path:
+        window.load_tallies(str(Path(tallies_path).absolute()))
     if step_paths:
         QTimer.singleShot(200, lambda: window.open_step(list(step_paths)))
     return app.exec()

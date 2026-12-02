@@ -15,6 +15,10 @@ from vtkmodules.vtkRenderingCore import vtkCellPicker
 from ..style import HIGHLIGHT_RGB
 from ..tessellate import Mesh
 
+# the most voxel faces drawn on the outside of a tally mesh; a finer mesh is drawn
+# as its box
+MAX_DRAWN_FACE_CELLS = 400_000
+
 
 class CadView(QWidget):
     """The 3D CAD view.
@@ -47,6 +51,8 @@ class CadView(QWidget):
         self._highlight: list[int] = []
         self._opacity = 1.0
         self._section: tuple | None = None
+        self._overlay_actors: list[str] = []
+        self._overlays: list[dict] = []
 
         self._picker = vtkCellPicker()
         self._picker.SetTolerance(0.0005)
@@ -72,6 +78,8 @@ class CadView(QWidget):
         self._colours = colours
         self._visible = None
         self._highlight = []
+        # the tallies belong to the model that was open
+        self.set_tally_overlays([])
         self._redraw(reset_camera=True)
 
     def set_colours(self, colours: np.ndarray) -> None:
@@ -105,6 +113,99 @@ class CadView(QWidget):
         self._section = None if axis is None else (axis, offset, bbox)
         self._draw_section()
         self.plotter.render()
+
+    def set_tally_overlays(self, overlays: list[dict]) -> None:
+        """Draw tallies over the model, without moving the camera.
+
+        Each overlay is a dict with a ``name``, an ``rgb`` colour and either a
+        ``box`` (lower corner, upper corner and voxels of a mesh tally, drawn as
+        the translucent faces and lines of its voxels) or ``solids`` (solid
+        indices, drawn in the colour over the solids of a cell tally).
+        """
+        self._overlays = list(overlays)
+        self._apply_overlays()
+        self.plotter.render()
+
+    def _apply_overlays(self) -> None:
+        for name in self._overlay_actors:
+            self.plotter.remove_actor(name, render=False)
+        self._overlay_actors = []
+        for k, overlay in enumerate(self._overlays):
+            colour = [c / 255 for c in overlay["rgb"]]
+            if overlay.get("box") is not None:
+                self._draw_mesh_overlay(k, overlay["box"], colour)
+            elif overlay.get("solids"):
+                self._draw_solids_overlay(k, overlay["solids"], colour)
+
+    def _draw_mesh_overlay(self, k: int, box, colour) -> None:
+        lower, upper, dims = box
+        # the faces of the box carry the voxel lines: drawing every voxel of a
+        # fine mesh in 3D would be far too much
+        faces_per_side = (
+            dims[0] * dims[1] + dims[1] * dims[2] + dims[0] * dims[2]
+        ) * 2
+        if faces_per_side <= MAX_DRAWN_FACE_CELLS:
+            grid = pv.RectilinearGrid(
+                *[np.linspace(lower[i], upper[i], int(dims[i]) + 1) for i in range(3)]
+            )
+            try:
+                surface = grid.extract_surface(algorithm="dataset_surface")
+            except TypeError:  # older pyvista has no algorithm keyword
+                surface = grid.extract_surface()
+        else:
+            surface = pv.Box(
+                bounds=(lower[0], upper[0], lower[1], upper[1], lower[2], upper[2])
+            )
+        faces, lines = f"tally_{k}_faces", f"tally_{k}_lines"
+        self.plotter.add_mesh(
+            surface,
+            color=colour,
+            opacity=0.12,
+            lighting=False,
+            name=faces,
+            pickable=False,
+            show_scalar_bar=False,
+            reset_camera=False,
+        )
+        self.plotter.add_mesh(
+            surface,
+            color=colour,
+            style="wireframe",
+            line_width=1,
+            opacity=0.7,
+            lighting=False,
+            name=lines,
+            pickable=False,
+            show_scalar_bar=False,
+            reset_camera=False,
+        )
+        self._overlay_actors += [faces, lines]
+
+    def _draw_solids_overlay(self, k: int, solids: list[int], colour) -> None:
+        if self._polydata is None:
+            return
+        mask = np.zeros(self._colours.shape[0], dtype=bool)
+        mask[np.asarray(solids, dtype=int)] = True
+        if self._visible is not None:
+            mask &= self._visible
+        cells = np.flatnonzero(mask[self._mesh.solid_ids])
+        if cells.size == 0:
+            return
+        name = f"tally_{k}_solids"
+        actor = self.plotter.add_mesh(
+            self._polydata.extract_cells(cells),
+            color=colour,
+            opacity=0.55,
+            name=name,
+            pickable=False,
+            show_scalar_bar=False,
+            reset_camera=False,
+        )
+        # over the coincident triangles of the model
+        mapper = actor.GetMapper()
+        mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(-1.0, -1.0)
+        self._overlay_actors.append(name)
 
     def fit(self) -> None:
         self.plotter.reset_camera()
@@ -140,9 +241,13 @@ class CadView(QWidget):
                 show_scalar_bar=False,
                 pickable=True,
                 lighting=True,
+                reset_camera=False,
             )
         self._draw_highlight()
         self._draw_section()
+        if any(o.get("solids") for o in self._overlays):
+            # the solids of a cell tally follow what is shown
+            self._apply_overlays()
         if reset_camera:
             self.plotter.reset_camera()
         self.plotter.render()
@@ -164,6 +269,7 @@ class CadView(QWidget):
             name="highlight",
             pickable=False,
             show_scalar_bar=False,
+            reset_camera=False,
         )
         # draw on top of the coincident triangles of the model
         mapper = actor.GetMapper()
@@ -196,6 +302,7 @@ class CadView(QWidget):
             pickable=False,
             show_edges=True,
             edge_color="#2563eb",
+            reset_camera=False,
         )
 
     # ------------------------------------------------------------------ picking

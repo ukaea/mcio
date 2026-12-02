@@ -215,6 +215,7 @@ def command_decompose(
 
     n = len(selected)
     cores = max(1, min(cores, n))
+    emit("STAGE", f"decomposing on {cores} core{'s' if cores != 1 else ''}")
     emit("PROGRESS", 0, n)
     # one run of all the solids: MCIO's pool gives each core the next solid as
     # soon as it is free, so no core waits for another's solid until the end
@@ -225,6 +226,7 @@ def command_decompose(
         except Exception as e:  # noqa: BLE001 - failed solids are reported per solid below
             emit("LOG", f"some solids failed: {str(e).splitlines()[0]}")
 
+    emit("STAGE", "saving results")
     results = []
     decomposed = {}
     for ds in decomposer.decomposition_solids:

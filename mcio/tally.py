@@ -330,7 +330,9 @@ class CellOrSurfaceTally(Tally):
         particle_filter = openmc.ParticleFilter(bins=self.particles)
         filters.append(particle_filter)
 
-        openmc_tally = openmc.Tally()
+        openmc_tally = openmc.Tally(
+            name=self.comment)
+        
         openmc_tally.scores = self.openmc_tally_score
 
         if self.cells:
@@ -338,6 +340,11 @@ class CellOrSurfaceTally(Tally):
                 [cell.openmc_cell for cell in self.cells]
             )
             filters.append(cell_or_surface_filter)
+
+            # assign volume if available
+            if all(cell.mcnp.volume is not None for cell in self.cells):
+                openmc_tally.volume = sum([cell.mcnp.volume for cell in self.cells])
+
         elif self.surfaces:
             cell_or_surface_filter = openmc.SurfaceFilter(
                 [surface.openmc_surface for surface in self.surfaces]

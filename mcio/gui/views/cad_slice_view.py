@@ -29,6 +29,7 @@ from ..session import Session
 from ..slice import SliceWindow
 from ..style import HIGHLIGHT_RGB, OVERLAP_RGBA
 from .select_box import SelectViewBox, pixel_box
+from .tally_slice import TallySliceLines
 
 
 @dataclass
@@ -113,6 +114,8 @@ class CadSliceView(QWidget):
 
         self.image = pg.ImageItem()
         self.plot.addItem(self.image)
+        # mesh tallies cut by the slice plane
+        self.tally_lines = TallySliceLines(self.plot)
 
         self.session: Session | None = None
         self.solid_bboxes: np.ndarray | None = None
