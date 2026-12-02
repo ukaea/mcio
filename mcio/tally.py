@@ -330,9 +330,8 @@ class CellOrSurfaceTally(Tally):
         particle_filter = openmc.ParticleFilter(bins=self.particles)
         filters.append(particle_filter)
 
-        openmc_tally = openmc.Tally(
-            name=self.comment)
-        
+        # the name is set below from the comment, only when there is one
+        openmc_tally = openmc.Tally()
         openmc_tally.scores = self.openmc_tally_score
 
         if self.cells:
