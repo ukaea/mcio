@@ -96,7 +96,7 @@ class Model:
         self._materials: dict[str, Material] = {}
         self._transforms: set[Transform] = set()
         self._universes: set[Universe] = set()
-        self.mcnp: MCNPRunParameters = (
+        self._mcnp: MCNPRunParameters = (
             mcnp_run_parameters if mcnp_run_parameters else MCNPRunParameters()
         )
         self._summary_data: dict[str, Any] = summary_data if summary_data else {}
@@ -113,6 +113,28 @@ class Model:
         self._asign_numbers()
 
         self._openmc_model: openmc.model.Model | None = None
+
+    @property
+    def mcnp(self):
+        return self._mcnp
+
+    @mcnp.setter
+    def mcnp(self, mcnp_run_parameters):
+        """Set MCNP run parameters and apply to all cells in model
+
+        Parameters
+        ----------
+        mcnp_run_parameters : _type_
+            _description_
+        """
+        self._mcnp = mcnp_run_parameters
+
+        for cell in self.cells:
+            for particle in self.mcnp.modes:
+                if particle in cell.mcnp.importances:
+                    continue
+                else:
+                    cell.mcnp.importances[particle] = 1.0
 
     @property
     def cell_number_min(self) -> int:
@@ -370,7 +392,7 @@ class Model:
         output = ""
 
         # write messages
-        for mcnp_card in self.mcnp.messages:
+        for mcnp_card in self._mcnp.messages:
             output += mcnp_card.as_string + "\n"
 
         # write summary box
@@ -434,7 +456,7 @@ class Model:
 
         # run parameters
         output += MCNPHeader("RUN PARAMETERS").as_string
-        output += self.mcnp.mcnp_card.as_string
+        output += self._mcnp.mcnp_card.as_string
 
         return output
 
@@ -486,6 +508,7 @@ class Model:
 
         return output
 
+    @check_folder_exists_for_file_path("output_filename")
     def write_serpent(self, output_filename: str | os.PathLike) -> None:
         """Write the model as a Serpent2 input file.
 
@@ -553,6 +576,7 @@ class Model:
         # return model
         return self._openmc_model
 
+    @check_folder_exists_for_file_path("output_folder")
     def write_openmc(
         self, output_folder: str | os.PathLike = os.path.join("output", "openmc")
     ) -> None:
@@ -597,6 +621,7 @@ class Model:
         # return root tag as string
         return root_tag.get_string
 
+    @check_folder_exists_for_file_path("output_filename")
     def write_gdml(self, output_filename: str | os.PathLike) -> None:
         """Write the model as a GDML file.
 

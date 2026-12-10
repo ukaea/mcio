@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import time
 
 
@@ -43,6 +44,25 @@ def run_decompose(args: argparse.Namespace) -> None:
     if args.read_decompose_parameters:
         decom_params = DecompositionParameters.read(args.read_decompose_parameters)
 
+    # write the formatting parameters file
+    if args.write_formatting:
+        formatting.write(args.write_formatting)
+        sys.exit(0)
+
+    # read the formatting parameters into the shared instance, which cell.py and
+    # the other writers already hold
+    if args.read_formatting:
+        new_formatting = Formatting.read(args.read_formatting)
+        for field in dataclasses.fields(Formatting):
+            setattr(formatting, field.name, getattr(new_formatting, field.name))
+
+    # where the output goes: each path not given follows --output_dir
+    output_dir = args.output_dir or "output"
+    output_mcnp = args.output_mcnp or os.path.join(output_dir, "model_mcnp.i")
+    output_openmc = args.output_openmc or os.path.join(output_dir, "model_openmc")
+    # the parameters and voids go next to the mcnp model
+    output_folder = os.path.dirname(output_mcnp) or "."
+
     # record time taken
     time_start = time.time()
 
@@ -54,21 +74,29 @@ def run_decompose(args: argparse.Namespace) -> None:
         cell_number_min=args.cell_number_minimum,
     )
 
-    decomposer.run(cores=args.cores, debug=args.debug)
+    # set single core mode if a small number of bodies detected
+    decomposer.run(
+        cores=args.cores if args.cores else (8 if len(decomposer.decomposition_solids) > 50 else 1),
+        debug=args.debug)
 
     # apply tallies from json if provided
     if args.tallies:
         decomposer.tallies_from_json(args.tallies)
 
     # write output files for mcnp
-    decomposer.model.mcnp._prdmp_intervals = 100
-    decomposer.model.mcnp._void = True
+    decomposer.model._mcnp._prdmp_intervals = 100
+    decomposer.model._mcnp._void = True
+
     if args.xsdir:
-        decomposer.model.mcnp.xsdir = args.xsdir
-    decomposer.model.write_mcnp(args.output_mcnp)
+        decomposer.model._mcnp.xsdir = args.xsdir
+
+    # write the mcnp model
+    decomposer.model.write_mcnp(output_mcnp)
 
     # save decompose params
-    decomposer.decom_params.write(os.path.join("output", "decompose_parameters.json"))
+    decomposer.decom_params.write(
+        os.path.join(output_folder, "decompose_parameters.json")
+    )
 
     # write output files for openmc if available
     try:
@@ -78,63 +106,64 @@ def run_decompose(args: argparse.Namespace) -> None:
 
     # check if openmc loaded, if so, write openmc output file
     if importlib.util.find_spec("openmc") is not None:
-        decomposer.model.write_openmc(args.output_openmc)
+        decomposer.model.write_openmc(output_openmc)
 
     # debugging
-    for i, decomposition_solid in enumerate(decomposer.decomposition_solids, start=1):
-        n_split_solids = len(decomposition_solid.split_solids)
-        if n_split_solids > decomposer.decom_params.debug_large_number_of_split_solids:
-            step_file_writer = STEPFileWriter(decomposer.decom_params)
-            step_file_writer.add_solids(
-                [decomposition_solid.original_solid], "original_solid"
-            )
-            step_file_writer.add_solids(
-                [
-                    split_solid.split_solid
-                    for split_solid in decomposition_solid.split_solids
-                ],
-                "split_solids",
-            )
-            output_path = step_file_writer.write(
+    if logger.level <= 10:
+        for i, decomposition_solid in enumerate(decomposer.decomposition_solids, start=1):
+            n_split_solids = len(decomposition_solid.split_solids)
+            if n_split_solids > decomposer.decom_params.debug_large_number_of_split_solids:
+                step_file_writer = STEPFileWriter(decomposer.decom_params)
+                step_file_writer.add_solids(
+                    [decomposition_solid.original_solid], "original_solid"
+                )
+                step_file_writer.add_solids(
+                    [
+                        split_solid.split_solid
+                        for split_solid in decomposition_solid.split_solids
+                    ],
+                    "split_solids",
+                )
+                output_path = step_file_writer.write(
+                    os.path.join(
+                        decomposer.decom_params.debug_large_number_of_split_solids_directory,
+                        f"solid_{i}_split_solids_{n_split_solids}.stp",
+                    )
+                )
+                logger.info(
+                    f"solid_{i} produced {n_split_solids} split solids - see {output_path}"
+                )
+
+            if (
+                decomposition_solid.profile_time_decomposition
+                > decomposer.decom_params.debug_long_conversion_time
+            ):
+                step_file_writer = STEPFileWriter(decomposer.decom_params)
+                step_file_writer.add_solids(
+                    [decomposition_solid.original_solid], "original_solid"
+                )
+                step_file_writer.add_solids(
+                    [
+                        split_solid.split_solid
+                        for split_solid in decomposition_solid.split_solids
+                    ],
+                    "split_solids",
+                )
+                output_path = step_file_writer.write(
+                    os.path.join(
+                        decomposer.decom_params.debug_long_conversion_time_directory,
+                        f"solid_{i}_time_{decomposition_solid.profile_time_decomposition:.2e}.stp",
+                    )
+                )
+                logger.info(
+                    f"solid_{i} produced {n_split_solids} split solids - see {output_path}"
+                )
+
+            output_path = decomposition_solid.save(
                 os.path.join(
-                    decomposer.decom_params.debug_large_number_of_split_solids_directory,
-                    f"solid_{i}_split_solids_{n_split_solids}.stp",
+                    decomposer.decom_params.debug_save_solid, f"decomposed_solid_{i}.stp"
                 )
             )
-            logger.info(
-                f"solid_{i} produced {n_split_solids} split solids - see {output_path}"
-            )
-
-        if (
-            decomposition_solid.profile_time_decomposition
-            > decomposer.decom_params.debug_long_conversion_time
-        ):
-            step_file_writer = STEPFileWriter(decomposer.decom_params)
-            step_file_writer.add_solids(
-                [decomposition_solid.original_solid], "original_solid"
-            )
-            step_file_writer.add_solids(
-                [
-                    split_solid.split_solid
-                    for split_solid in decomposition_solid.split_solids
-                ],
-                "split_solids",
-            )
-            output_path = step_file_writer.write(
-                os.path.join(
-                    decomposer.decom_params.debug_long_conversion_time_directory,
-                    f"solid_{i}_time_{decomposition_solid.profile_time_decomposition:.2e}.stp",
-                )
-            )
-            logger.info(
-                f"solid_{i} produced {n_split_solids} split solids - see {output_path}"
-            )
-
-        output_path = decomposition_solid.save(
-            os.path.join(
-                decomposer.decom_params.debug_save_solid, f"decomposed_solid_{i}.step"
-            )
-        )
 
     # save void octree
     if args.save_voids:
@@ -157,7 +186,7 @@ def run_decompose(args: argparse.Namespace) -> None:
 
             for i, void_octree in enumerate(all_voids, start=start_index):
                 void_octree.save(
-                    os.path.join("analysis", "voids", f"void_octree_{i}.stp")
+                    os.path.join(output_folder, "voids", f"void_octree_{i}.stp")
                 )
                 progress.advance(task_id)
 
@@ -181,7 +210,9 @@ def run_decompose(args: argparse.Namespace) -> None:
             if cell.material:
                 cell.material.strip_isotopes(ADVANTG_MISSING_ISOTOPES)
 
-        decomposer.model.mcnp.xsdir = args.xsdir_advantg
+        # keep the xsdir of the main model unless one is given for advantg
+        if args.xsdir_advantg:
+            decomposer.model._mcnp.xsdir = args.xsdir_advantg
         decomposer.model.write_mcnp(args.output_mcnp_advantg)
 
     print(f'total time taken: {time.time() - time_start:.1f} seconds')
@@ -285,18 +316,30 @@ def main() -> argparse.Namespace | None:
     )
     decomp = subparsers.add_parser("decompose", help=decomp_help_msg)
     decomp.add_argument("--input", "-i", nargs="+", help="list of step files")
+
+    decomp.add_argument(
+        "--output_dir",
+        "-od",
+        default=None,
+        help="folder for the output (default: output); the mcnp and openmc "
+        "models, decompose_parameters.json and the voids go here unless "
+        "their own paths are given",
+    )
+    
     decomp.add_argument(
         "--output_mcnp",
         "-om",
-        default=os.path.join("output", "model_mcnp.i"),
-        help="output folder path for mcnp model",
+        default=None,
+        help="output folder path for mcnp model (default: <output_dir>/model_mcnp.i)",
     )
+
     decomp.add_argument(
         "--output_openmc",
         "-oo",
-        default=os.path.join("output", "model_openmc"),
-        help="output folder path for openmc model",
+        default=None,
+        help="output folder path for openmc model (default: <output_dir>/model_openmc)",
     )
+
     decomp.add_argument(
         "--output_mcnp_advantg",
         "-oa",
@@ -306,9 +349,9 @@ def main() -> argparse.Namespace | None:
     decomp.add_argument(
         "--cores",
         "-c",
-        default=20,
+        default=None,
         type=int,
-        help="number of cores to apply multiprocess",
+        help="number of cores to apply multiprocess (default = 8 or 1 if fewer than 50 bodies)",
     )
     decomp.add_argument(
         "--materials",
@@ -333,7 +376,16 @@ def main() -> argparse.Namespace | None:
         default=None,
         const="decompose_parameters.json",
     )
-    decomp.add_argument("--write_formatting", "-wf")
+    
+    decomp.add_argument(
+        "--write_formatting",
+        "-wf",
+        nargs="?",
+        type=str,
+        default=None,
+        const="mcnp_formatting.json",
+        help="write the default formatting parameters to a json file and exit",
+    )
     decomp.add_argument(
         "--read_formatting",
         "-rf",
@@ -341,7 +393,9 @@ def main() -> argparse.Namespace | None:
         type=str,
         default=None,
         const="mcnp_formatting.json",
+        help="read the formatting parameters from a json file",
     )
+    
     decomp.add_argument(
         "--tallies", "-t", type=str, default=None, help="json tally file"
     )
@@ -475,6 +529,15 @@ def main() -> argparse.Namespace | None:
     # Parse args
     args = parser.parse_args()
 
+    # decompose needs step files, unless it only writes a parameters or formatting file
+    if (
+        args.command == "decompose"
+        and not args.input
+        and not args.write_decompose_parameters
+        and not args.write_formatting
+    ):
+        decomp.error("the following arguments are required: --input/-i")
+
     # handle help for sub-parsers
     if (args.command == "help") or (args.command is None):
         if args.command is None:
@@ -489,7 +552,12 @@ def main() -> argparse.Namespace | None:
 
 
 if __name__ == "__main__":
+    # get args form command line
     args = main()
+
+    # help was printed: nothing to run
+    if args is None:
+        sys.exit(0)
 
     # store functions for command line methods
     METHODS = {
@@ -503,6 +571,7 @@ if __name__ == "__main__":
     # imports after parse of command line args, to avoid imoport of ocp as slow
     import importlib
     import importlib.util
+    import dataclasses
 
     from rich.progress import (
         BarColumn,
@@ -521,6 +590,7 @@ if __name__ == "__main__":
     from .decompose import Decomposer
     from .decomposeparams import DecompositionParameters
     from .diagnostic import lost_particles_from_mcnp_run
+    from .formatting import Formatting, formatting
     from .ocp import STEPFileWriter
 
     if args.command in METHODS:

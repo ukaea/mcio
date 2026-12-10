@@ -79,7 +79,10 @@ from .ocp import (
     count_surface_by_type,
     extract_ocp_shape_type_from_shape,
 )
-from .ocpproperties import _solid_complexity
+from .ocpproperties import (
+    _solid_complexity,
+    _is_outside_face_of_degenerate_torus
+)
 from .ocpfilereadwrite import STEPFileReader, STEPFileWriter
 from .parallellogging import (
     configure_worker_logger,
@@ -186,10 +189,7 @@ class Analysis:
                 self.FACE_TYPE_COUNT[surface_type] += 1
                 self.FACE_TYPE_COUNT_PER_BODY[decomposition_solid][surface_type] += 1
 
-                if (
-                    isinstance(surface, Geom_ToroidalSurface)
-                    and surface.MinorRadius() > surface.MajorRadius()
-                ):
+                if _is_outside_face_of_degenerate_torus(face, surface):
                     self.DEGENERATE_TORI_COUNT += 1
                     self.DEGENERATE_TORI_PER_BODY[decomposition_solid] = (
                         self.DEGENERATE_TORI_PER_BODY.get(decomposition_solid, 0) + 1

@@ -14,6 +14,7 @@ import warnings
 from typing import Any
 
 from .table import Table
+from .utils import check_folder_exists_for_file_path
 
 
 class ParameterLookup:
@@ -81,6 +82,7 @@ class ParameterLookup:
         ]
         return "".join([table.as_string for table in tables])
 
+    @check_folder_exists_for_file_path("output_path")
     def write(self, output_path: str) -> None:
         """Write the parameter values to a json file.
 

@@ -52,12 +52,15 @@ from .views.csg_view import CsgView
 from .views.inspector import Inspector
 from .views.jobs import WorkerJob
 from .views.material_dialog import MaterialDialog
+from .views.mesh_result_slice import MeshResultSlice
+from .views.mesh_results_panel import MeshResultsPanel
 from .views.params_dialog import ParametersDialog
-from .views.tally_panel import TallyPanel
 from .views.progress_dialog import ProgressDialog, format_seconds
+from .views.tally_panel import TallyPanel
 from .views.tree_view import StructureTree
 
 SLIDER_STEPS = 1000
+CLIP_STEPS = 1000
 ICON_PATH = Path(__file__).resolve().parent / "resources" / "mcio.ico"
 
 
@@ -98,11 +101,17 @@ class MainWindow(QMainWindow):
         self._cad2d_synced = False
         self.cell_card = CellCardView()
         self.tally_panel = TallyPanel()
-        # the left panel switches between the structure tree and the tallies
+        self.results_panel = MeshResultsPanel()
+        # mesh results drawn under the tally lines of both 2D views
+        for view in (self.csg, self.cad2d):
+            view.mesh_results = MeshResultSlice(view.plot)
+        # the left panel switches between the structure tree, the tallies and
+        # the mesh results
         self.left_tabs = QTabWidget()
         self.left_tabs.setObjectName("bottomTabs")
         self.left_tabs.addTab(self.tree, "Structure")
         self.left_tabs.addTab(self.tally_panel, "Tallies")
+        self.left_tabs.addTab(self.results_panel, "Mesh results")
         left = QSplitter(Qt.Vertical)
         left.addWidget(_panel(self.left_tabs))
         left.addWidget(_panel(self.cell_card))
@@ -250,6 +259,23 @@ class MainWindow(QMainWindow):
                 "density or composition (right click a solid for the same)",
             )
         )
+        track(
+            g.add_button(
+                "Copy\nmaterial",
+                glyph_icon("⧉", "#b45309"),
+                lambda: self.edit_material("copy"),
+                "Make a new material as a copy of the chosen one, with its own "
+                "name, number, density and composition",
+            )
+        )
+        track(
+            g.add_button(
+                "New\nmaterial",
+                glyph_icon("+", "#b45309"),
+                lambda: self.edit_material("new"),
+                "Make a new material from nothing: name, density and composition",
+            )
+        )
         g = page.add_group("Tallies")
         g.add_button(
             "Load\ntallies",
@@ -266,6 +292,13 @@ class MainWindow(QMainWindow):
                 "Add a tally for the selected solids or assemblies (right click "
                 "a solid or assembly for the same). The Tallies tab lists them",
             )
+        )
+        g.add_button(
+            "Load mesh\nresults",
+            glyph_icon("▦", "#0082ca"),
+            lambda: self.load_mesh_results(),
+            "Load the mesh tallies of an MCNP meshtal file or an OpenMC "
+            "statepoint (.h5) and draw them under the 2D CAD and CSG slices",
         )
         g = page.add_group("Export")
         track(
@@ -373,6 +406,38 @@ class MainWindow(QMainWindow):
         self.show_plane.setChecked(True)
         self.show_plane.toggled.connect(lambda _: self._update_section())
         track(g.add_small(self.show_plane))
+        g = page.add_group("Clip 3D")
+        self.clip_on = QCheckBox("Clip plane")
+        self.clip_on.setToolTip(
+            "Cut the 3D model and the tally meshes with a plane, to see a cross "
+            "section"
+        )
+        self.clip_axis = QComboBox()
+        self.clip_axis.addItems(["X", "Y", "Z"])
+        self.clip_axis.setCurrentIndex(2)
+        self.clip_pos = QSlider(Qt.Horizontal)
+        self.clip_pos.setRange(0, CLIP_STEPS)
+        self.clip_pos.setValue(CLIP_STEPS // 2)
+        self.clip_pos.setFixedWidth(120)
+        self.clip_offset = QDoubleSpinBox()
+        self.clip_offset.setDecimals(3)
+        self.clip_offset.setRange(-1e9, 1e9)
+        self.clip_offset.setSuffix(" cm")
+        self.clip_offset.setButtonSymbols(QDoubleSpinBox.NoButtons)
+        self.clip_flip = QCheckBox("Keep the other side")
+        for widget, label in (
+            (self.clip_on, None),
+            (self.clip_axis, "Axis"),
+            (self.clip_pos, "Position"),
+            (self.clip_offset, "At"),
+            (self.clip_flip, None),
+        ):
+            track(g.add_small(widget, label))
+        self.clip_on.toggled.connect(lambda _: self._clip_toggled())
+        self.clip_axis.currentIndexChanged.connect(lambda _: self._clip_axis_changed())
+        self.clip_pos.valueChanged.connect(self._clip_slider_moved)
+        self.clip_offset.editingFinished.connect(self._clip_offset_typed)
+        self.clip_flip.toggled.connect(lambda _: self._update_clip())
 
         # Decompose
         page = ribbon.add_page("Decompose")
@@ -617,6 +682,8 @@ class MainWindow(QMainWindow):
         self.tree.visibility_changed.connect(self._apply_visible)
         self.tally_panel.changed.connect(self._tallies_changed)
         self.tally_panel.message.connect(self._log)
+        self.results_panel.changed.connect(self._update_slice_tallies)
+        self.results_panel.message.connect(self._log)
         self.cad.solid_picked.connect(lambda i: self.tree.select_solids([i]))
         self.csg.solid_clicked.connect(self._on_csg_click)
         self.csg.status.connect(self.status_text.setText)
@@ -699,8 +766,10 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"MCIO GUI {__version__} - {session.title}")
         self.tree.set_session(session)
         colours = self._colours()
+        self.clip_on.setChecked(False)  # the old model's plane means nothing here
         self.cad.set_mesh(mesh, colours)
         self.tally_panel.set_session(session)
+        self.results_panel.set_start_dir(str(session.cache_dir.parent))
         self.cad2d.set_session(session, colours)
         self.csg.set_session(session, colours)
         self.cad2d.set_plane(self.csg.axis, self.csg.offset)
@@ -799,10 +868,21 @@ class MainWindow(QMainWindow):
         self._update_slice_tallies()
 
     def _update_slice_tallies(self) -> None:
-        """Draw the mesh tallies cut by the slice plane on both 2D views."""
-        overlays = self.tally_panel.overlays() if self.session is not None else []
+        """Draw the mesh tallies, and the mesh results, cut by the slice plane
+        on both 2D views."""
+        has_model = self.session is not None
+        overlays = self.tally_panel.overlays() if has_model else []
+        layers = self.results_panel.layers if has_model else []
         for view in (self.csg, self.cad2d):
+            view.mesh_results.set(layers, self.csg.axis, self.csg.offset)
             view.tally_lines.set(overlays, self.csg.axis, self.csg.offset)
+
+    def load_mesh_results(self, path: str | None = None) -> None:
+        """Add the mesh results of an MCNP meshtal file or an OpenMC statepoint
+        (asks for the file if no path is given) and show them in the Mesh
+        results tab."""
+        if self.results_panel.load_dialog(path):
+            self.left_tabs.setCurrentWidget(self.results_panel)
 
     def load_tallies(self, path: str | None = None) -> None:
         """Add the tallies of a tally json (asks for the file if no path is
@@ -820,6 +900,59 @@ class MainWindow(QMainWindow):
         self.tally_panel.add_dialog(tally_type, labels)
 
     # ------------------------------------------------------------- materials
+
+    # ----------------------------------------------------------- clipping plane
+
+    def _clip_range(self) -> tuple[float, float]:
+        """Lowest and highest coordinate of the model along the clip axis."""
+        bounds = self.cad.bounds()
+        if bounds is None:
+            return (-1.0, 1.0)
+        axis = self.clip_axis.currentIndex()
+        return (bounds[2 * axis], bounds[2 * axis + 1])
+
+    def _set_clip_offset(self, offset: float) -> None:
+        """Set the position of the plane, keeping the slider and box in step."""
+        low, high = self._clip_range()
+        for widget in (self.clip_pos, self.clip_offset):
+            widget.blockSignals(True)
+        self.clip_offset.setValue(offset)
+        span = high - low
+        fraction = 0.5 if span <= 0 else (offset - low) / span
+        self.clip_pos.setValue(round(min(max(fraction, 0.0), 1.0) * CLIP_STEPS))
+        for widget in (self.clip_pos, self.clip_offset):
+            widget.blockSignals(False)
+        self._update_clip()
+
+    def _clip_toggled(self) -> None:
+        if self.clip_on.isChecked():
+            # start in the middle of the model
+            low, high = self._clip_range()
+            self._set_clip_offset((low + high) / 2)
+        else:
+            self._update_clip()
+
+    def _clip_axis_changed(self) -> None:
+        low, high = self._clip_range()
+        self._set_clip_offset((low + high) / 2)
+
+    def _clip_slider_moved(self, value: int) -> None:
+        low, high = self._clip_range()
+        self._set_clip_offset(low + (high - low) * value / CLIP_STEPS)
+
+    def _clip_offset_typed(self) -> None:
+        self._set_clip_offset(self.clip_offset.value())
+
+    def _update_clip(self) -> None:
+        """Send the clipping plane to the 3D view."""
+        if self.clip_on.isChecked():
+            self.cad.set_clip(
+                self.clip_axis.currentIndex(),
+                self.clip_offset.value(),
+                self.clip_flip.isChecked(),
+            )
+        else:
+            self.cad.set_clip(None)
 
     def _materials_from_command_line(self, path: str) -> None:
         """Apply the materials json given on the command line, unless the model
@@ -883,7 +1016,9 @@ class MainWindow(QMainWindow):
             action.setChecked(key == current)
             action.triggered.connect(lambda _=False, k=key: self.set_material(k))
         menu.addSeparator()
-        menu.addAction("Edit density or composition…", self.edit_material)
+        menu.addAction("Edit density or composition…", lambda: self.edit_material())
+        menu.addAction("Copy material…", lambda: self.edit_material("copy"))
+        menu.addAction("New material…", lambda: self.edit_material("new"))
         menu.addAction("Load materials json…", lambda: self.load_materials())
         for action in menu.actions():
             if action.text().startswith(("Void", "Edit")) or action.isCheckable():
@@ -904,20 +1039,32 @@ class MainWindow(QMainWindow):
         )
         self._materials_changed()
 
-    def edit_material(self) -> None:
+    def edit_material(self, start: str | None = None) -> None:
+        """Open the material dialog for the selected solids. ``start`` is "copy"
+        or "new" to begin with a new material (which needs no selected solids;
+        without any it is only added to the materials)."""
         if self.session is None:
             return
-        if not self.selected:
+        if not self.selected and start is None:
             QMessageBox.information(
                 self, "Nothing selected", "Select solids in the tree or a view first."
             )
             return
-        current = self.session.materials.key_of(self.selected[0])
+        current = (
+            self.session.materials.key_of(self.selected[0]) if self.selected else None
+        )
         dialog = MaterialDialog(
-            self.session.materials, current, len(self.selected), self
+            self.session.materials, current, len(self.selected), self, start=start
         )
         if dialog.exec():
-            self.set_material(dialog.key)
+            if self.selected:
+                self.set_material(dialog.key)
+            else:
+                self._log(
+                    "added "
+                    + self.session.materials.label_of_key(dialog.key)
+                )
+                self._materials_changed()
 
     def _materials_changed(self) -> None:
         self.session.materials_changed()
@@ -1608,6 +1755,7 @@ def main(
     step_paths: list[str] | None = None,
     materials_path: str | None = None,
     tallies_path: str | None = None,
+    results_path: str | None = None,
 ) -> int:
     """Start the GUI, opening the STEP files given as one model.
 
@@ -1622,6 +1770,9 @@ def main(
     tallies_path : str | None, optional
         Tally json (as ``mcio decompose -t``) to show over the model, by default
         none.
+    results_path : str | None, optional
+        MCNP meshtal file or OpenMC statepoint of mesh results to draw under the
+        2D slices, by default none.
 
     Returns
     -------
@@ -1633,10 +1784,17 @@ def main(
         parser.add_argument("step_files", nargs="*", help="STEP files, one model")
         parser.add_argument("--materials", "-m", default=None, help="materials json")
         parser.add_argument("--tallies", "-t", default=None, help="tally json")
+        parser.add_argument(
+            "--results",
+            "-r",
+            default=None,
+            help="mesh results: an MCNP meshtal file or an OpenMC statepoint (.h5)",
+        )
         args = parser.parse_args()
         step_paths = args.step_files
         materials_path = materials_path or args.materials
         tallies_path = tallies_path or args.tallies
+        results_path = results_path or args.results
     app = QApplication.instance() or QApplication(sys.argv[:1])
     if sys.platform == "win32":
         # its own taskbar entry and icon, rather than Python's
@@ -1652,6 +1810,8 @@ def main(
         window.pending_materials = str(Path(materials_path).absolute())
     if tallies_path:
         window.load_tallies(str(Path(tallies_path).absolute()))
+    if results_path:
+        window.load_mesh_results(str(Path(results_path).absolute()))
     if step_paths:
         QTimer.singleShot(200, lambda: window.open_step(list(step_paths)))
     return app.exec()

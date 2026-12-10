@@ -682,7 +682,7 @@ def _get_uv_bounds_from_ocp_face(
             u_min, u_max = _normalise_periodic_boundaries_across_2pi(u_min, u_max)
         elif isinstance(surface, Geom_ToroidalSurface):
             u_min, u_max = _normalise_periodic_boundaries_across_2pi(u_min, u_max)
-            v_min, v_max = _normalise_periodic_boundaries_across_2pi(u_min, u_max)
+            v_min, v_max = _normalise_periodic_boundaries_across_2pi(v_min, v_max)
 
     # check range
     return u_min, u_max, v_min, v_max
@@ -1343,3 +1343,56 @@ def rotation_matrix_from_ocp_vectors(vec_1: gp_Vec, vec_2: gp_Vec) -> np.ndarray
 def _solid_complexity(solid: TopoDS_Solid) -> int:
     """Rough cost of decomposing a solid, for running the hardest first."""
     return len(extract_ocp_shape_type_from_shape(solid, TopAbs_FACE))
+
+def _is_outside_face_of_degenerate_torus(
+    face: TopoDS_Face,
+    surface: Geom_Surface | None = None,
+    n_samples: int = 9,
+    tol: float = 1e-6
+    ) -> bool:
+    """Check if a face is on the outside of a degenerate torus.
+
+    A torus with a minor radius ``r`` larger than its major radius ``R`` crosses its
+    own axis. The signed distance of its surface from the axis is
+    ``R + r * cos(v)``. Where this is positive the surface is the outside of the
+    torus, which an MCNP torus describes. Where it is negative the surface is on the
+    inside, within the outside surface.
+
+    Parameters
+    ----------
+    face : TopoDS_Face
+        The face to check.
+    surface : Geom_Surface | None, optional
+        The surface of the face, found from the face if not given, by default None
+    n_samples : int, optional
+        Number of ``v`` values checked across the face, by default 9
+    tol : float, optional
+        Relative tolerance on the distance from the axis, so that a face edge on the
+        axis crossing is on the inside, by default 1e-6
+
+    Returns
+    -------
+    bool
+        True if the face is on a degenerate torus and any of it is on the outside
+        (including a face which crosses the axis), False for any other face,
+        including a face wholly on the inside of a degenerate torus.
+    """
+    if surface is None:
+        surface = _get_ocp_surface_from_ocp_face(face)
+    if not isinstance(surface, Geom_ToroidalSurface):
+        return False
+
+    r_major = surface.MajorRadius()
+    r_minor = surface.MinorRadius()
+    if r_minor <= r_major:
+        return False
+
+    _, _, v_min, v_max = _get_uv_bounds_from_ocp_face(
+        face, normalise_periodic_params=False
+    )
+    limit = tol * (r_major + r_minor)
+    for i in range(n_samples):
+        v = v_min + (v_max - v_min) * i / (n_samples - 1)
+        if r_major + r_minor * math.cos(v) > limit:
+            return True
+    return False

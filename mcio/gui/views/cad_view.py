@@ -4,13 +4,17 @@ each triangle."""
 
 from __future__ import annotations
 
+import math
+from dataclasses import replace
+
 import numpy as np
 import pyvista as pv
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 from pyvistaqt import QtInteractor
-from vtkmodules.vtkRenderingCore import vtkCellPicker
+from vtkmodules.vtkCommonDataModel import vtkPlane
+from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkProperty
 
 from ..style import HIGHLIGHT_RGB
 from ..tessellate import Mesh
@@ -18,6 +22,18 @@ from ..tessellate import Mesh
 # the most voxel faces drawn on the outside of a tally mesh; a finer mesh is drawn
 # as its box
 MAX_DRAWN_FACE_CELLS = 400_000
+# the angle of each straight piece of a curve of a cylindrical mesh, and the most
+# boundaries drawn in each direction of one
+ARC_DEGREES = 5.0
+MAX_BOUNDARY_LINES = 40
+
+
+def _thin(edges: np.ndarray, most: int = MAX_BOUNDARY_LINES) -> np.ndarray:
+    """Every nth edge (always the first and last) so that no more than about
+    ``most`` are drawn."""
+    step = max(1, -(-len(edges) // most))
+    keep = np.unique(np.append(np.arange(0, len(edges), step), len(edges) - 1))
+    return edges[keep]
 
 
 class CadView(QWidget):
@@ -53,6 +69,8 @@ class CadView(QWidget):
         self._section: tuple | None = None
         self._overlay_actors: list[str] = []
         self._overlays: list[dict] = []
+        # the clipping plane: (axis, offset, flip), None when off
+        self._clip: tuple[int, float, bool] | None = None
 
         self._picker = vtkCellPicker()
         self._picker.SetTolerance(0.0005)
@@ -102,6 +120,7 @@ class CadView(QWidget):
     def set_highlight(self, indices: list[int]) -> None:
         self._highlight = list(indices)
         self._draw_highlight()
+        self._apply_clip()
         self.plotter.render()
 
     def set_opacity(self, opacity: float) -> None:
@@ -114,13 +133,62 @@ class CadView(QWidget):
         self._draw_section()
         self.plotter.render()
 
+    def bounds(self) -> tuple[float, ...] | None:
+        """Bounding box of the model (xmin, xmax, ymin, ymax, zmin, zmax)."""
+        return None if self._polydata is None else tuple(self._polydata.bounds)
+
+    def set_clip(self, axis: int | None, offset: float = 0.0, flip: bool = False) -> None:
+        """Cut the model and the tally meshes with a plane at ``offset`` along
+        an axis (None switches the clipping off).
+
+        The side with the larger coordinate is kept, or the smaller when
+        ``flip``. The cut is made on the graphics card, so moving the plane is
+        instant. The insides of the cut solids are drawn in grey, so that the
+        cross section looks solid.
+        """
+        self._clip = None if axis is None else (int(axis), float(offset), bool(flip))
+        self._apply_clip()
+        self.plotter.render()
+
+    def _apply_clip(self) -> None:
+        """Put the clipping plane on every actor of the model and the tallies."""
+        plane = None
+        if self._clip is not None:
+            axis, offset, flip = self._clip
+            normal = [0.0, 0.0, 0.0]
+            # the plane keeps the side its normal points to
+            normal[axis] = -1.0 if flip else 1.0
+            origin = [0.0, 0.0, 0.0]
+            origin[axis] = offset
+            plane = vtkPlane()
+            plane.SetOrigin(*origin)
+            plane.SetNormal(*normal)
+        names = ["cad", "highlight", *self._overlay_actors]
+        for name in names:
+            actor = self.plotter.renderer.actors.get(name)
+            if actor is None:
+                continue
+            mapper = actor.GetMapper()
+            mapper.RemoveAllClippingPlanes()
+            if plane is not None:
+                mapper.AddClippingPlane(plane)
+            if name == "cad":
+                if plane is None:
+                    actor.SetBackfaceProperty(None)
+                else:
+                    inside = vtkProperty()
+                    inside.SetColor(0.62, 0.64, 0.7)
+                    inside.SetAmbient(0.55)
+                    inside.SetDiffuse(0.4)
+                    actor.SetBackfaceProperty(inside)
+
     def set_tally_overlays(self, overlays: list[dict]) -> None:
         """Draw tallies over the model, without moving the camera.
 
         Each overlay is a dict with a ``name``, an ``rgb`` colour and either a
-        ``box`` (lower corner, upper corner and voxels of a mesh tally, drawn as
-        the translucent faces and lines of its voxels) or ``solids`` (solid
-        indices, drawn in the colour over the solids of a cell tally).
+        ``box`` (the ``MeshGrid`` of a mesh tally, rectilinear or cylindrical,
+        drawn as the translucent faces and lines of its voxels) or ``solids``
+        (solid indices, drawn in the colour over the solids of a cell tally).
         """
         self._overlays = list(overlays)
         self._apply_overlays()
@@ -136,26 +204,14 @@ class CadView(QWidget):
                 self._draw_mesh_overlay(k, overlay["box"], colour)
             elif overlay.get("solids"):
                 self._draw_solids_overlay(k, overlay["solids"], colour)
+        self._apply_clip()
 
-    def _draw_mesh_overlay(self, k: int, box, colour) -> None:
-        lower, upper, dims = box
-        # the faces of the box carry the voxel lines: drawing every voxel of a
-        # fine mesh in 3D would be far too much
-        faces_per_side = (
-            dims[0] * dims[1] + dims[1] * dims[2] + dims[0] * dims[2]
-        ) * 2
-        if faces_per_side <= MAX_DRAWN_FACE_CELLS:
-            grid = pv.RectilinearGrid(
-                *[np.linspace(lower[i], upper[i], int(dims[i]) + 1) for i in range(3)]
-            )
-            try:
-                surface = grid.extract_surface(algorithm="dataset_surface")
-            except TypeError:  # older pyvista has no algorithm keyword
-                surface = grid.extract_surface()
+    def _draw_mesh_overlay(self, k: int, mesh, colour) -> None:
+        if mesh.is_cylindrical:
+            surface, wire = self._cylinder_surfaces(mesh)
         else:
-            surface = pv.Box(
-                bounds=(lower[0], upper[0], lower[1], upper[1], lower[2], upper[2])
-            )
+            surface = self._rectilinear_surface(mesh)
+            wire = surface
         faces, lines = f"tally_{k}_faces", f"tally_{k}_lines"
         self.plotter.add_mesh(
             surface,
@@ -168,7 +224,7 @@ class CadView(QWidget):
             reset_camera=False,
         )
         self.plotter.add_mesh(
-            surface,
+            wire,
             color=colour,
             style="wireframe",
             line_width=1,
@@ -180,6 +236,78 @@ class CadView(QWidget):
             reset_camera=False,
         )
         self._overlay_actors += [faces, lines]
+
+    def _rectilinear_surface(self, mesh):
+        """The surface of a rectilinear mesh: its voxels when there are few
+        enough, otherwise just its box."""
+        n = mesh.shape
+        # the faces of the box carry the voxel lines: drawing every voxel of a
+        # fine mesh in 3D would be far too much
+        faces_per_side = (n[0] * n[1] + n[1] * n[2] + n[0] * n[2]) * 2
+        if faces_per_side <= MAX_DRAWN_FACE_CELLS:
+            grid = pv.RectilinearGrid(*mesh.edges)
+            try:
+                return grid.extract_surface(algorithm="dataset_surface")
+            except TypeError:  # older pyvista has no algorithm keyword
+                return grid.extract_surface()
+        lower, upper = mesh.bounds()
+        return pv.Box(bounds=(lower[0], upper[0], lower[1], upper[1], lower[2], upper[2]))
+
+    def _cylinder_surfaces(self, mesh):
+        """The outer surface of a cylindrical mesh (curved, from many short
+        straight pieces) and its bin boundaries as lines."""
+        r_edges, h_edges, t_edges = mesh.edges
+        # a bin of the angle is an arc, so each is drawn from short pieces
+        pieces = np.concatenate(
+            [
+                np.linspace(a, b, max(2, math.ceil(math.degrees(b - a) / ARC_DEGREES) + 1))[:-1]
+                for a, b in zip(t_edges[:-1], t_edges[1:])
+            ]
+            + [t_edges[-1:]]
+        )
+        shell = replace(
+            mesh,
+            edges=(r_edges[[0, -1]], h_edges[[0, -1]], pieces),
+        ).corner_points()
+        surface = pv.StructuredGrid(shell[..., 0], shell[..., 1], shell[..., 2])
+        try:
+            surface = surface.extract_surface(algorithm="dataset_surface")
+        except TypeError:
+            surface = surface.extract_surface()
+
+        # the lines: an arc round the axis at each radius and height, and the
+        # radial and axial lines at each angle
+        axis, first, second = mesh.basis()
+
+        def point(r, h, t):
+            return (
+                mesh.origin
+                + np.multiply.outer(h, axis)
+                + np.multiply.outer(r * np.cos(t), first)
+                + np.multiply.outer(r * np.sin(t), second)
+            )
+
+        r_lines = _thin(r_edges)
+        h_lines = _thin(h_edges)
+        t_lines = _thin(t_edges)
+        paths = []
+        for r in r_lines:
+            for h in h_lines:
+                paths.append(point(r, h, pieces))
+        for t in t_lines:
+            for h in h_lines:
+                paths.append(point(np.array([r_edges[0], r_edges[-1]]), h, t))
+            for r in r_lines:
+                paths.append(point(r, np.array([h_edges[0], h_edges[-1]]), t))
+        points = np.concatenate(paths)
+        cells = []
+        start = 0
+        for path in paths:
+            cells.append([len(path), *range(start, start + len(path))])
+            start += len(path)
+        wire = pv.PolyData(points)
+        wire.lines = np.concatenate(cells)
+        return surface, wire
 
     def _draw_solids_overlay(self, k: int, solids: list[int], colour) -> None:
         if self._polydata is None:
@@ -245,6 +373,7 @@ class CadView(QWidget):
             )
         self._draw_highlight()
         self._draw_section()
+        self._apply_clip()
         if any(o.get("solids") for o in self._overlays):
             # the solids of a cell tally follow what is shown
             self._apply_overlays()
