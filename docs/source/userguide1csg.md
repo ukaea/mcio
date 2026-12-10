@@ -14,7 +14,7 @@ from mcio.surface import XPlane, YPlane, ZPlane, SphereAtOrigin
 from mcio.material import Material
 from mcio.cell import Cell
 from mcio.source import Point, SourceEnergyDistribution
-from mcio.tally import VolumeFluenceTally, PulseHeightTally, FluenceMeshTally
+from mcio.tally import VolumeFluenceTally, PulseHeightTally, RectilinearFluenceMesh
 from mcio.mcnp import MCNPRunParameters
 from mcio.model import Model
 ```
@@ -91,6 +91,8 @@ The native tallies which are included in mcio, and their mappings to MCNP and Op
 | VolumeFluenceTally    | F4                 | 'flux'                  |
 | EnergyDepositionTally | F6                 | 'heating'               |
 | PulseHeightTally      | F8                 | 'pulse-height'          |
+| RectilinearFluenceMesh | FMESH4 (rectilinear) | 'flux' on a regular or rectilinear mesh |
+| FluenceCylindricalMeshTally | FMESH4 (cylindrical) | 'flux' on a cylindrical mesh |
 
 ```{warning}
 The tallies are in their default forms in each radiation transport code and each code may not handle the tallies equivalently. Notably, for the 'SurfaceCurrent' tally,  MCNP tallies the total current crossing the surface while OpenMC tallies the net current crossing the surface. Equivalence between the tallies can be obtained but that is left to the user. Energies must be input in MeV.
@@ -106,13 +108,46 @@ tally_fluence_cell_dose = VolumeFluenceTally(cells=[cell_cube],
 
 tally_pulse_height = PulseHeightTally(cells=[cell_cube], comment='cube cell pulse height', energies=[0.1, 0.2, 0.3])
 
-mesh_tally_fluence = FluenceMeshTally(x_min=-100, x_max=100, x_ints=40,
-                                      y_min=-100, y_max=100, y_ints=40,
-                                      z_min=-100, z_max=100, z_ints=40)
+mesh_tally_fluence = RectilinearFluenceMesh(x_min=-100, x_max=100, x_bins=40,
+                                            y_min=-100, y_max=100, y_bins=40,
+                                            z_min=-100, z_max=100, z_bins=40)
 
 tallies = [tally_fluence_cell_dose,
            tally_pulse_height,
            mesh_tally_fluence]
+```
+
+#### Mesh tallies
+
+Fluence can be tallied on a rectilinear (Cartesian) mesh with `RectilinearFluenceMesh`, or on a cylindrical mesh with `FluenceCylindricalMeshTally`. Both are written as an MCNP `FMESH` card and as an OpenMC mesh tally. Lengths are in cm and energies in MeV, and `energies`, `particles`, `comment` and `dose_conversion_factors` can be set as for the other tallies.
+
+For a rectilinear mesh the lower corner of the mesh is `x_min`, `y_min`, `z_min`. Along each axis the mesh is divided into one or more coarse intervals which end at the (absolute) values given in `x_max`, `y_max` and `z_max`. The numbers in `x_bins`, `y_bins` and `z_bins` are the number of equal bins in each coarse interval, as for the MCNP `IMESH`/`IINTS`, `JMESH`/`JINTS` and `KMESH`/`KINTS` entries. A single value gives a single interval and a list gives several, for example a finer mesh near the origin:
+
+```python
+# 20 bins in x from -100 to -10, and then 90 bins from -10 to 100
+mesh_tally_graded = RectilinearFluenceMesh(x_min=-100, x_max=[-10, 100], x_bins=[20, 90],
+                                           y_min=-100, y_max=100, y_bins=40,
+                                           z_min=-100, z_max=100, z_bins=40)
+```
+
+A mesh which covers a bounding box, with a margin on every side, can be made with `RectilinearFluenceMesh.from_bounding_box(bounding_box, resolution, extension)`.
+
+For a cylindrical mesh the centre of the base of the cylinder is `x0`, `y0`, `z0` and the direction of its axis is `axis` (MCNP `AXS`, along z by default). The radius is measured from the axis, the height along the axis from the base, and the angle from the direction `vector` (MCNP `VEC`, along x by default, which must not be parallel to `axis`). Angles are anticlockwise looking down the axis towards the base. As for the rectilinear mesh, `radial_max`, `height_max` and `theta_max` are the upper bounds of the coarse intervals in each direction and `radial_bins`, `height_bins` and `theta_bins` are the numbers of bins in each of them. The radial intervals start at the axis and the height intervals at the base. The angles are in radians, up to a full turn of 2 pi, which MCIO converts to the fractions of a turn which MCNP requires.
+
+```python
+import math
+from mcio.tally import FluenceCylindricalMeshTally
+
+# a cylinder of radius 50 cm and height 200 cm, with its base centred on z = -100 cm,
+# split into 10 radial, 40 height and 12 angular bins
+mesh_tally_cylinder = FluenceCylindricalMeshTally(x0=0, y0=0, z0=-100,
+                                                  radial_max=50, radial_bins=10,
+                                                  height_max=200, height_bins=40,
+                                                  theta_max=math.tau, theta_bins=12)
+```
+
+```{warning}
+OpenMC cylindrical meshes cannot be rotated. They always have their axis along z and measure their angles from the x axis, so a `FluenceCylindricalMeshTally` with a different `axis` or `vector` can be written for MCNP but raises an exception when it is written for OpenMC.
 ```
 
 There are some tally features which are specific to MCNP and OpenMC which can be set separately. For MCNP these are cell and surface flagging, tally multipliers, tally divisors and dose interpolation. For OpenMC there is dose interpolation (more to be added to MCIO in future). Examples of how to define them are shown below. Note that if a single value is set as the tally divisor (as in the example) then that value will be applied to all cell/surfaces in the tally, otherwise a list can be supplied for the divisors.

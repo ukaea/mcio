@@ -8,6 +8,7 @@ import os
 import unittest
 from unittest import mock
 
+import mcio.__main__ as main_module
 from mcio.__main__ import main
 
 
@@ -24,9 +25,12 @@ class MCIOUnitTestCLI(unittest.TestCase):
         args, _ = parse("decompose", "-i", "model.stp")
         self.assertEqual(args.command, "decompose")
         self.assertEqual(args.input, ["model.stp"])
-        self.assertEqual(args.cores, 20)
-        self.assertEqual(args.output_mcnp, os.path.join("output", "model_mcnp.i"))
-        self.assertEqual(args.output_openmc, os.path.join("output", "model_openmc"))
+        # the defaults are worked out in run_decompose, from the number of bodies
+        # and from the output folder
+        self.assertIsNone(args.cores)
+        self.assertIsNone(args.output_dir)
+        self.assertIsNone(args.output_mcnp)
+        self.assertIsNone(args.output_openmc)
         self.assertIsNone(args.materials)
         self.assertIsNone(args.tallies)
         self.assertIsNone(args.xsdir)
@@ -95,9 +99,54 @@ class MCIOUnitTestCLI(unittest.TestCase):
         args, _ = parse("decompose", "-i", "model.stp", "model_2.stp", "-c", "12")
         self.assertEqual(args.cores, 12)
 
+    def test_decompose_needs_input_unless_writing_parameters(self):
+        with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            parse("decompose")
+        self.assertEqual(raised.exception.code, 2)
+        args, _ = parse("decompose", "-wdp")
+        self.assertEqual(args.write_decompose_parameters, "decompose_parameters.json")
+
     def test_unknown_option_exits(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             parse("decompose", "-i", "a.stp", "-n", "12")
+
+
+class MCIOUnitTestDecomposeCores(unittest.TestCase):
+    """The number of cores run_decompose gives the decomposer, with the
+    decomposer and the models replaced by mocks (no CAD is read)."""
+
+    def run_decompose(self, n_solids, *argv):
+        args, _ = parse("decompose", "-i", "model.stp", *argv)
+        decomposer = mock.MagicMock()
+        decomposer.decomposition_solids = [object()] * n_solids
+        mcio_module = mock.MagicMock()
+        mcio_module.decompose.Decomposer.return_value = decomposer
+        logger = mock.MagicMock()
+        logger.level = 20  # no debugging output
+        with mock.patch.multiple(
+            main_module,
+            mcio=mcio_module,
+            logger=logger,
+            DecompositionParameters=mock.MagicMock(),
+            importlib=mock.MagicMock(),
+            create=True,
+        ), contextlib.redirect_stdout(io.StringIO()):
+            main_module.run_decompose(args)
+        return decomposer.run.call_args.kwargs["cores"]
+
+    def test_few_bodies_run_on_one_core(self):
+        self.assertEqual(self.run_decompose(1), 1)
+        self.assertEqual(self.run_decompose(50), 1)
+
+    def test_many_bodies_run_on_eight_cores(self):
+        self.assertEqual(self.run_decompose(51), 8)
+        self.assertEqual(self.run_decompose(5000), 8)
+
+    def test_cores_given_are_used_for_any_size(self):
+        self.assertEqual(self.run_decompose(3, "-c", "4"), 4)
+        self.assertEqual(self.run_decompose(500, "-c", "2"), 2)
 
 
 if __name__ == "__main__":

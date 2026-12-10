@@ -359,7 +359,6 @@ class MCNPReader:
 
         # card_indexes = [(i) for i, row in enumerate(run_parameters_rows) if any([bool(v.search(row)) for k, v in re_cards.items()])]
 
-
 class Mesh:
     """Rectangular mesh boundaries with energy and time bins.
 

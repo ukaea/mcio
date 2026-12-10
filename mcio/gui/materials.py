@@ -210,6 +210,10 @@ class MaterialAssignments:
     def label_of(self, index: int) -> str:
         return material_label(self.material_of(index), self.key_of(index))
 
+    def label_of_key(self, key: str | None) -> str:
+        """Short description of a material by its key."""
+        return material_label(None if key is None else self.materials.get(key), key)
+
     def labels(self) -> list[tuple[str, str]]:
         """(key, label) of every material, json ones first, by number."""
         return sorted(

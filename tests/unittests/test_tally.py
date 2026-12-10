@@ -1,11 +1,16 @@
+import math
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import numpy as np
 from unitutils import HAS_OPENMC, CustomAssertions, requires_openmc
 
 import mcio
+
+if HAS_OPENMC:
+    import openmc
 
 
 class MCIOUnitTestTally(unittest.TestCase, CustomAssertions):
@@ -39,16 +44,16 @@ class MCIOUnitTestTally(unittest.TestCase, CustomAssertions):
             comment="Dose Tally",
             energies=[5.0, 10.0, 20.0],
         )
-        tally_mesh = mcio.tally.FluenceMeshTally(
+        tally_mesh = mcio.tally.RectilinearFluenceMesh(
             x_min=-50,
             x_max=50,
             y_min=-40,
             y_max=40,
             z_min=-30,
             z_max=30,
-            x_ints=10,
-            y_ints=8,
-            z_ints=6,
+            x_bins=10,
+            y_bins=8,
+            z_bins=6,
         )
 
         tally_surfflux.mcnp.tally_divisor = 1
@@ -60,7 +65,7 @@ class MCIOUnitTestTally(unittest.TestCase, CustomAssertions):
             cells=[cell_sph, cell_v, cell_g],
             tallies=[tally_flux, tally_surfflux, tally_current, tally_dose, tally_mesh],
         )
-        sph_model.mcnp.modes = ["neutron"]
+        sph_model._mcnp.modes = ["neutron"]
 
         sph_model.write_mcnp(self.temp_dir / "sph_model.mcnp")
         if HAS_OPENMC:
@@ -170,3 +175,290 @@ class MCIOUnitTestTally(unittest.TestCase, CustomAssertions):
         generated_file = self.temp_dir / "tallies.xml"
 
         self.compare_xml(reference_file, generated_file)
+
+
+class MCIOUnitTestMeshTallyMCNP(unittest.TestCase):
+    """MCNP cards and constructors of the rectilinear and cylindrical meshes."""
+
+    def card_lines(self, tally):
+        """Non-empty lines of the MCNP card of a tally given the number 7."""
+        tally.number = 7
+        return [line.strip() for line in tally.mcnp_card.as_string.splitlines() if line]
+
+    def test_rectilinear_single_values_become_lists(self):
+        mesh = mcio.tally.RectilinearFluenceMesh(
+            x_max=5, y_max=6, z_max=7, x_bins=2, y_bins=3, z_bins=4
+        )
+
+        self.assertEqual(mesh.x_max, [5])
+        self.assertEqual(mesh.y_max, [6])
+        self.assertEqual(mesh.z_max, [7])
+        self.assertEqual(mesh.x_bins, [2])
+        self.assertEqual(mesh.y_bins, [3])
+        self.assertEqual(mesh.z_bins, [4])
+
+    def test_rectilinear_card_multiple_coarse_intervals(self):
+        mesh = mcio.tally.RectilinearFluenceMesh(
+            x_min=-10,
+            x_max=[0, 10],
+            x_bins=[2, 4],
+            y_max=5,
+            y_bins=5,
+            z_max=1,
+            z_bins=1,
+            energies=[1.0, 10.0],
+            comment="rectilinear mesh",
+        )
+
+        self.assertEqual(
+            self.card_lines(mesh),
+            [
+                "FMESH74:N geom = rec",
+                "origin = -1.00000000e+01 0.00000000e+00 0.00000000e+00",
+                "imesh 0.00000000e+00 1.00000000e+01 iints 2 4",
+                "jmesh 5.00000000e+00 jints 5",
+                "kmesh 1.00000000e+00 kints 1",
+                "emesh",
+                "1.000000e+00 1.000000e+01",
+                "FC74     rectilinear mesh",
+            ],
+        )
+
+    def test_rectilinear_from_bounding_box(self):
+        bounding_box = mcio.geometric.BoundingBox(
+            x_min=-10, x_max=30, y_min=0, y_max=10, z_min=5, z_max=25
+        )
+
+        mesh = mcio.tally.RectilinearFluenceMesh.from_bounding_box(
+            bounding_box, resolution=5, extension=2, particles=["photon"]
+        )
+
+        # the mesh is extended on each side and has bins no wider than the
+        # resolution
+        self.assertEqual((mesh.x_min, mesh.x_max, mesh.x_bins), (-12, [32], [9]))
+        self.assertEqual((mesh.y_min, mesh.y_max, mesh.y_bins), (-2, [12], [3]))
+        self.assertEqual((mesh.z_min, mesh.z_max, mesh.z_bins), (3, [27], [5]))
+        self.assertEqual(mesh.particles, ["photon"])
+
+    def test_cylindrical_single_values_become_lists(self):
+        mesh = mcio.tally.FluenceCylindricalMeshTally(
+            theta_max=math.pi,
+            theta_bins=2,
+            height_max=6,
+            height_bins=3,
+            radial_max=7,
+            radial_bins=4,
+        )
+
+        self.assertEqual(mesh.theta_max, [math.pi])
+        self.assertEqual(mesh.height_max, [6])
+        self.assertEqual(mesh.radial_max, [7])
+        self.assertEqual(mesh.theta_bins, [2])
+        self.assertEqual(mesh.height_bins, [3])
+        self.assertEqual(mesh.radial_bins, [4])
+
+    def test_cylindrical_default_card(self):
+        # a full turn in radians is one revolution for MCNP
+        self.assertEqual(
+            self.card_lines(mcio.tally.FluenceCylindricalMeshTally()),
+            [
+                "FMESH74:N geom = cyl",
+                "origin = 0.00000000e+00 0.00000000e+00 0.00000000e+00",
+                "axs = 0.00000000e+00 0.00000000e+00 1.00000000e+00",
+                "vec = 1.00000000e+00 0.00000000e+00 0.00000000e+00",
+                "imesh 1.00000000e+00 iints 1",
+                "jmesh 1.00000000e+00 jints 1",
+                "kmesh 1.00000000e+00 kints 1",
+            ],
+        )
+
+    def test_cylindrical_card_multiple_coarse_intervals(self):
+        mesh = mcio.tally.FluenceCylindricalMeshTally(
+            x0=1,
+            y0=2,
+            z0=3,
+            theta_max=[math.pi / 2, math.pi],
+            theta_bins=[3, 4],
+            height_max=[10, 20],
+            height_bins=[5, 2],
+            radial_max=15,
+            radial_bins=6,
+            axis=(1, 0, 0),
+            vector=(0, 1, 0),
+            energies=[1.0, 10.0],
+            comment="cylindrical mesh",
+        )
+
+        # the angles are written in revolutions (a quarter and a half turn)
+        self.assertEqual(
+            self.card_lines(mesh),
+            [
+                "FMESH74:N geom = cyl",
+                "origin = 1.00000000e+00 2.00000000e+00 3.00000000e+00",
+                "axs = 1.00000000e+00 0.00000000e+00 0.00000000e+00",
+                "vec = 0.00000000e+00 1.00000000e+00 0.00000000e+00",
+                "imesh 1.50000000e+01 iints 6",
+                "jmesh 1.00000000e+01 2.00000000e+01 jints 5 2",
+                "kmesh 2.50000000e-01 5.00000000e-01 kints 3 4",
+                "emesh",
+                "1.000000e+00 1.000000e+01",
+                "FC74     cylindrical mesh",
+            ],
+        )
+
+    def test_cylindrical_from_bounding_box(self):
+        bounding_box = mcio.geometric.BoundingBox(
+            x_min=-10, x_max=30, y_min=0, y_max=10, z_min=5, z_max=25
+        )
+
+        mesh = mcio.tally.FluenceCylindricalMeshTally.from_bounding_box(
+            bounding_box,
+            resolution_theta=math.pi / 2,
+            resolution_height=5,
+            resolution_radial=5,
+            extension=2,
+        )
+
+        # the axis is through the centre of the box, the base is below the box,
+        # a full turn is covered and the radius reaches the larger half width
+        self.assertEqual((mesh.x0, mesh.y0, mesh.z0), (10, 5, 3))
+        self.assertEqual(mesh.theta_max, [math.tau])
+        self.assertEqual(mesh.theta_bins, [4])
+        self.assertEqual(mesh.radial_max, [22])
+        self.assertEqual(mesh.radial_bins, [5])
+
+    def test_from_dict(self):
+        for label, expected in (
+            ("rectilinearfluencemesh", mcio.tally.RectilinearFluenceMesh),
+            ("fluencemeshtally", mcio.tally.RectilinearFluenceMesh),
+            ("fluencecylindricalmeshtally", mcio.tally.FluenceCylindricalMeshTally),
+        ):
+            tally = mcio.tally.Tally.from_dict(label, {"particles": ["photon"]})
+            self.assertIsInstance(tally, expected)
+            self.assertEqual(tally.particles, ["photon"])
+
+
+@requires_openmc
+class MCIOUnitTestMeshTallyOpenMC(unittest.TestCase):
+    """OpenMC meshes of the rectilinear and cylindrical mesh tallies."""
+
+    def mesh_of(self, tally):
+        mesh_filters = [
+            f for f in tally.openmc_tally.filters if isinstance(f, openmc.MeshFilter)
+        ]
+        self.assertEqual(len(mesh_filters), 1)
+        return mesh_filters[0].mesh
+
+    def test_rectilinear_single_interval_is_a_regular_mesh(self):
+        mesh = self.mesh_of(
+            mcio.tally.RectilinearFluenceMesh(
+                x_min=-50,
+                x_max=50,
+                y_min=-40,
+                y_max=40,
+                z_min=-30,
+                z_max=30,
+                x_bins=10,
+                y_bins=8,
+                z_bins=6,
+            )
+        )
+
+        self.assertIsInstance(mesh, openmc.RegularMesh)
+        self.assertEqual(list(mesh.dimension), [10, 8, 6])
+        self.assertEqual(list(mesh.lower_left), [-50, -40, -30])
+        self.assertEqual(list(mesh.upper_right), [50, 40, 30])
+
+    def test_rectilinear_multiple_intervals_is_a_rectilinear_mesh(self):
+        mesh = self.mesh_of(
+            mcio.tally.RectilinearFluenceMesh(
+                x_min=-10, x_max=[0, 10], x_bins=[2, 4], y_max=5, y_bins=5
+            )
+        )
+
+        self.assertIsInstance(mesh, openmc.RectilinearMesh)
+        self.assertEqual(list(mesh.x_grid), [-10, -5, 0, 2.5, 5, 7.5, 10])
+        self.assertEqual(list(mesh.y_grid), [0, 1, 2, 3, 4, 5])
+        self.assertEqual(list(mesh.z_grid), [0, 1])
+
+    def test_rectilinear_bins_and_intervals_must_match(self):
+        mesh = mcio.tally.RectilinearFluenceMesh(x_max=[5, 10], x_bins=[2, 2, 2])
+
+        with self.assertRaises(Exception):
+            mesh.openmc_tally
+
+    def test_rectilinear_filters(self):
+        tally = mcio.tally.RectilinearFluenceMesh(
+            energies=[1.0, 10.0],
+            particles=["neutron"],
+            comment="mesh",
+            dose_conversion_factors=[[5, 10], [0.15, 0.30]],
+        ).openmc_tally
+
+        self.assertEqual(tally.name, "mesh")
+        self.assertEqual(tally.scores, ["flux"])
+        self.assertEqual(
+            [type(f) for f in tally.filters],
+            [
+                openmc.ParticleFilter,
+                openmc.MeshFilter,
+                openmc.EnergyFilter,
+                openmc.EnergyFunctionFilter,
+            ],
+        )
+        # energies are converted from MeV to eV
+        self.assertEqual(list(tally.filters[2].values), [1.0e6, 10.0e6])
+
+    def test_cylindrical_mesh(self):
+        mesh = self.mesh_of(
+            mcio.tally.FluenceCylindricalMeshTally(
+                x0=1,
+                y0=2,
+                z0=3,
+                theta_max=[math.pi / 2, math.pi],
+                theta_bins=[1, 2],
+                height_max=[10, 20],
+                height_bins=[2, 1],
+                radial_max=15,
+                radial_bins=3,
+            )
+        )
+
+        self.assertIsInstance(mesh, openmc.CylindricalMesh)
+        self.assertEqual(list(mesh.r_grid), [0, 5, 10, 15])
+        self.assertEqual(list(mesh.z_grid), [0, 5, 10, 20])
+        np.testing.assert_allclose(
+            mesh.phi_grid, [0, math.pi / 2, 3 * math.pi / 4, math.pi]
+        )
+        self.assertEqual(list(mesh.origin), [1, 2, 3])
+
+    def test_cylindrical_scaled_axis_and_vector(self):
+        # a scaled axis and vector are the same directions
+        mesh = self.mesh_of(
+            mcio.tally.FluenceCylindricalMeshTally(axis=(0, 0, 5), vector=(2, 0, 0))
+        )
+
+        self.assertIsInstance(mesh, openmc.CylindricalMesh)
+
+    def test_cylindrical_unsupported_axis_and_vector(self):
+        # openmc cylindrical meshes cannot be rotated
+        for axis, vector in (
+            ((1, 0, 0), (1, 0, 0)),
+            ((0, 0, -1), (1, 0, 0)),
+            ((0, 0, 1), (0, 1, 0)),
+        ):
+            mesh = mcio.tally.FluenceCylindricalMeshTally(axis=axis, vector=vector)
+            with self.assertRaises(Exception):
+                mesh.openmc_tally
+
+    def test_cylindrical_filters(self):
+        tally = mcio.tally.FluenceCylindricalMeshTally(
+            energies=[1.0, 10.0], comment="cyl", particles=["photon"]
+        ).openmc_tally
+
+        self.assertEqual(tally.name, "cyl")
+        self.assertEqual(tally.scores, ["flux"])
+        self.assertEqual(
+            [type(f) for f in tally.filters],
+            [openmc.ParticleFilter, openmc.MeshFilter, openmc.EnergyFilter],
+        )

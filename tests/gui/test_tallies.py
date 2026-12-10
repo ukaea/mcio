@@ -12,6 +12,7 @@ import numpy as np
 
 from mcio.gui import tallies
 from mcio.gui.tallies import (
+    CYLINDRICAL_MESH,
     MESH,
     VOLUME_FLUENCE,
     TallySpec,
@@ -58,19 +59,20 @@ class MCIOUnitTestTallies(unittest.TestCase):
     def test_mesh_from_the_bounding_box_of_the_matches(self):
         spec = TallySpec(label="Magnet", tally_type=MESH, resolution=5.0)
         resolved = resolve(spec, JOINED, BOXES)
-        lower, upper, dims = resolved.mesh
+        lower, upper = resolved.mesh.bounds()
         self.assertEqual(list(lower), [0, 0, 0])
         self.assertEqual(list(upper), [20, 10, 10])
         # ceil(length / resolution), as the API does
-        self.assertEqual(list(dims), [4, 2, 2])
+        self.assertEqual(resolved.mesh.shape, (4, 2, 2))
         self.assertEqual(resolved.n_voxels, 16)
 
     def test_extension_grows_the_mesh(self):
         spec = TallySpec(label="Shield", resolution=10.0, extension=5.0)
-        lower, upper, dims = resolve(spec, JOINED, BOXES).mesh
+        mesh = resolve(spec, JOINED, BOXES).mesh
+        lower, upper = mesh.bounds()
         self.assertEqual(list(lower), [-5, -5, -5])
         self.assertEqual(list(upper), [35, 10, 10])
-        self.assertEqual(list(dims), [4, 2, 2])
+        self.assertEqual(mesh.shape, (4, 2, 2))
 
     def test_no_match_gives_no_mesh(self):
         resolved = resolve(TallySpec(label="nope", resolution=5.0), JOINED, BOXES)
@@ -128,18 +130,103 @@ class MCIOUnitTestTallies(unittest.TestCase):
             },
         )
         self.assertIsNone(spec.resolution)
-        lower, upper, dims = mesh_geometry(spec, None)
+        mesh = mesh_geometry(spec, None)
+        lower, upper = mesh.bounds()
         self.assertEqual(list(lower), [-1, 0, 0])
         self.assertEqual(list(upper), [1, 2, 4])
-        self.assertEqual(list(dims), [4, 2, 8])
-        self.assertEqual(spec.to_json_data()["x_ints"], 4)
+        self.assertEqual(mesh.shape, (4, 2, 8))
+        # the older keys are written with the current ones
+        data = spec.to_json_data()
+        self.assertEqual(data["x_bins"], 4)
+        self.assertEqual(data["y_bins"], 2)
+        self.assertNotIn("x_ints", data)
+
+    def test_several_coarse_intervals(self):
+        spec = TallySpec.from_json_data(
+            "Anything",
+            {
+                "tally_type": "fluencemeshtally",
+                "x_min": 0,
+                "x_max": [10, 30],
+                "x_bins": [2, 4],
+                "y_max": 5,
+                "y_bins": 5,
+            },
+        )
+        mesh = mesh_geometry(spec, None)
+        self.assertEqual(list(mesh.edges[0]), [0, 5, 10, 15, 20, 25, 30])
+        self.assertEqual(mesh.shape, (6, 5, 1))
+        data = spec.to_json_data()
+        # several intervals are a list, one is a number
+        self.assertEqual(data["x_max"], [10, 30])
+        self.assertEqual(data["x_bins"], [2, 4])
+        self.assertEqual(data["y_max"], 5)
+
+    def test_mismatched_intervals_give_no_mesh(self):
+        spec = TallySpec.from_json_data(
+            "a",
+            {"tally_type": "fluencemeshtally", "x_max": [10, 30], "x_bins": [2]},
+        )
+        self.assertIsNone(mesh_geometry(spec, None))
+
+    def test_cylindrical_mesh(self):
+        spec = TallySpec.from_json_data(
+            "Anything",
+            {
+                "tally_type": "FluenceCylindricalMeshTally",
+                "x0": 1,
+                "y0": 2,
+                "z0": 3,
+                "axis": [0, 0, 1],
+                "vector": [1, 0, 0],
+                "radial_max": [10, 20],
+                "radial_bins": [2, 1],
+                "height_max": 30,
+                "height_bins": 3,
+                "theta_max": 3.141592653589793,
+                "theta_bins": 2,
+                "multiplier": 4,
+            },
+        )
+        self.assertEqual(spec.tally_type, CYLINDRICAL_MESH)
+        self.assertTrue(spec.is_mesh)
+        self.assertTrue(spec.is_cylindrical)
+        self.assertIsNone(spec.resolution)
+        self.assertEqual(spec.extra, {"multiplier": 4})
+        mesh = mesh_geometry(spec, None)
+        self.assertTrue(mesh.is_cylindrical)
+        self.assertEqual(mesh.shape, (3, 3, 2))
+        self.assertEqual(list(mesh.edges[0]), [0, 5, 10, 20])
+        self.assertEqual(list(mesh.origin), [1, 2, 3])
+        # a half turn
+        self.assertAlmostEqual(mesh.edges[2][-1], np.pi)
+        data = spec.to_json_data()
+        self.assertEqual(data["radial_max"], [10, 20])
+        self.assertEqual(data["height_bins"], 3)
+        self.assertEqual(data["axis"], [0, 0, 1])
+        self.assertEqual(data["multiplier"], 4)
+        self.assertNotIn("resolution", data)
+        self.assertIn("cylindrical", resolve(spec, JOINED, BOXES).describe())
+
+    def test_cylindrical_mesh_without_parameters_has_defaults(self):
+        spec = TallySpec.from_json_data("a", {"tally_type": CYLINDRICAL_MESH})
+        mesh = mesh_geometry(spec, None)
+        self.assertEqual(mesh.shape, (1, 1, 1))
+        self.assertAlmostEqual(mesh.edges[2][-1], 2 * np.pi)
+
+    def test_bad_cylindrical_mesh_gives_no_mesh(self):
+        spec = TallySpec.from_json_data(
+            "a",
+            {"tally_type": CYLINDRICAL_MESH, "axis": [0, 0, 1], "vector": [0, 0, 2]},
+        )
+        self.assertIsNone(mesh_geometry(spec, None))
 
     def test_extension_is_written_as_explicit_bounds(self):
         spec = TallySpec(label="Shield", resolution=10.0, extension=5.0)
         data = spec.to_json_data(tallies.union_bbox(BOXES, [2]))
         self.assertNotIn("resolution", data)
         self.assertEqual(data["x_min"], -5.0)
-        self.assertEqual(data["x_ints"], 4)
+        self.assertEqual(data["x_bins"], 4)
 
     def test_duplicate_labels_are_left_out_of_the_json(self):
         specs = [TallySpec(label="a"), TallySpec(label="a"), TallySpec(label="b")]

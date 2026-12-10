@@ -1,8 +1,9 @@
 """Tally definitions for MCNP and OpenMC output.
 
 Contains the :class:`Tally` base class, cell/surface tallies (current, surface
-and volume fluence, energy deposition, pulse height) and a regular mesh
-fluence tally, each able to produce an MCNP card and an OpenMC tally.
+and volume fluence, energy deposition, pulse height) and rectilinear and
+cylindrical mesh fluence tallies, each able to produce an MCNP card and an
+OpenMC tally.
 """
 
 from __future__ import annotations
@@ -89,7 +90,11 @@ class Tally:
         """
         # available tally type lookup
         TALLY_TYPES = {
-            "fluencemeshtally": FluenceMeshTally,
+            # "fluencemeshtally" is kept as the name used before the mesh tally was
+            # split into rectilinear and cylindrical versions
+            "fluencemeshtally": RectilinearFluenceMesh,
+            "rectilinearfluencemesh": RectilinearFluenceMesh,
+            "fluencecylindricalmeshtally": FluenceCylindricalMeshTally,
             "surfacecurrent": SurfaceCurrent,
             "surfacefluencetally": SurfaceFluenceTally,
             "volumefluencetally": VolumeFluenceTally,
@@ -482,29 +487,81 @@ class PulseHeightTally(CellOrSurfaceTally):
         self.openmc_tally_score = ["pulse-height"]
 
 
-class FluenceMeshTally(Tally):
-    """Regular Cartesian mesh fluence tally (MCNP FMESH, OpenMC mesh filter).
+def _grid_from_coarse_intervals(
+    lower: float, upper_bounds: list[float], bins: list[int]
+) -> list[float]:
+    """Mesh bin edges from MCNP style coarse intervals.
+
+    Parameters
+    ----------
+    lower : float
+        Lower bound of the first coarse interval.
+    upper_bounds : list[float]
+        Upper bound of each coarse interval.
+    bins : list[int]
+        Number of equal bins in each coarse interval.
+
+    Returns
+    -------
+    list[float]
+        Every bin edge, from ``lower`` to the last upper bound.
+
+    Raises
+    ------
+    Exception
+        If there is not one bin count per coarse interval.
+    """
+    if len(upper_bounds) != len(bins):
+        msg = (
+            f"mesh needs a number of bins for each coarse interval, but there are "
+            f"{len(upper_bounds)} upper bounds and {len(bins)} bin counts"
+        )
+        raise Exception(msg)
+
+    edges = [float(lower)]
+    for upper_bound, n_bins in zip(upper_bounds, bins):
+        # n_bins equal bins between the previous edge and this upper bound
+        edges.extend(np.linspace(edges[-1], upper_bound, int(n_bins) + 1)[1:].tolist())
+
+    return edges
+
+
+class RectilinearFluenceMesh(Tally):
+    """Rectilinear Cartesian mesh fluence tally (MCNP FMESH, OpenMC mesh filter).
+
+    The mesh starts at the lower corner (``x_min``, ``y_min``, ``z_min``) and,
+    along each axis, is divided into one or more coarse intervals which end at
+    the values in ``x_max``, ``y_max`` and ``z_max``. The matching entry of
+    ``x_bins``, ``y_bins`` or ``z_bins`` gives the number of equal mesh bins in
+    each coarse interval, as for the MCNP IMESH/IINTS, JMESH/JINTS and
+    KMESH/KINTS entries. Lengths are in cm and energies in MeV.
 
     Parameters
     ----------
     x_min : float, optional
         Lower x bound of the mesh, by default 0
-    x_max : float, optional
-        Upper x bound of the mesh, by default 1
+    x_max : float or list[float], optional
+        Upper x bound of each coarse interval in x (absolute coordinates), by
+        default 1
     y_min : float, optional
         Lower y bound of the mesh, by default 0
-    y_max : float, optional
-        Upper y bound of the mesh, by default 1
+    y_max : float or list[float], optional
+        Upper y bound of each coarse interval in y (absolute coordinates), by
+        default 1
     z_min : float, optional
         Lower z bound of the mesh, by default 0
-    z_max : float, optional
-        Upper z bound of the mesh, by default 1
-    x_ints : int or list[int], optional
-        Number of mesh intervals in x, by default 1
-    y_ints : int or list[int], optional
-        Number of mesh intervals in y, by default 1
-    z_ints : int or list[int], optional
-        Number of mesh intervals in z, by default 1
+    z_max : float or list[float], optional
+        Upper z bound of each coarse interval in z (absolute coordinates), by
+        default 1
+    x_bins : int or list[int], optional
+        Number of mesh bins in each coarse interval in x, one entry per entry
+        of ``x_max``, by default 1
+    y_bins : int or list[int], optional
+        Number of mesh bins in each coarse interval in y, one entry per entry
+        of ``y_max``, by default 1
+    z_bins : int or list[int], optional
+        Number of mesh bins in each coarse interval in z, one entry per entry
+        of ``z_max``, by default 1
     **kwargs : Any
         Passed to :class:`Tally`.
     """
@@ -512,46 +569,130 @@ class FluenceMeshTally(Tally):
     def __init__(
         self,
         x_min: float = 0,
-        x_max: float = 1,
+        x_max: float | list[float] = 1,
         y_min: float = 0,
-        y_max: float = 1,
+        y_max: float | list[float] = 1,
         z_min: float = 0,
-        z_max: float = 1,
-        x_ints: int | list[int] = 1,
-        y_ints: int | list[int] = 1,
-        z_ints: int | list[int] = 1,
+        z_max: float | list[float] = 1,
+        x_bins: int | list[int] = 1,
+        y_bins: int | list[int] = 1,
+        z_bins: int | list[int] = 1,
         **kwargs: Any,
     ) -> None:
-        """Initialise the FluenceMeshTally."""
+        """Initialise the RectilinearFluenceMesh."""
         super().__init__(**kwargs)
+
+        # MCNP tally type 4 is a track length (fluence) tally
         self.mcnp_tally_designator = 4
         self.openmc_tally_score = ["flux"]
 
+        # the lower corner of the mesh
         self.x_min: float = x_min
-        self.x_max: float = x_max
         self.y_min: float = y_min
-        self.y_max: float = y_max
         self.z_min: float = z_min
-        self.z_max: float = z_max
 
-        self.x_ints: list[int] = [x_ints] if isnumeric(x_ints) else x_ints
-        self.y_ints: list[int] = [y_ints] if isnumeric(y_ints) else y_ints
-        self.z_ints: list[int] = [z_ints] if isnumeric(z_ints) else z_ints
+        # the coarse interval upper bounds (a single value is stored as a list)
+        self.x_max: float | list[float] = x_max
+        self.y_max: float | list[float] = y_max
+        self.z_max: float | list[float] = z_max
+
+        # the number of bins in each coarse interval (a single value is stored
+        # as a list)
+        self.x_bins: list[int] = x_bins
+        self.y_bins: list[int] = y_bins
+        self.z_bins: list[int] = z_bins
+
+    @property
+    def x_max(self):
+        """Upper x bound of each coarse interval, always held as a list."""
+        return self._x_max
+
+    @x_max.setter
+    def x_max(self, x_max):
+        self._x_max = [x_max] if isnumeric(x_max) else x_max
+
+    @property
+    def y_max(self):
+        """Upper y bound of each coarse interval, always held as a list."""
+        return self._y_max
+
+    @y_max.setter
+    def y_max(self, y_max):
+        self._y_max = [y_max] if isnumeric(y_max) else y_max
+
+    @property
+    def z_max(self):
+        """Upper z bound of each coarse interval, always held as a list."""
+        return self._z_max
+
+    @z_max.setter
+    def z_max(self, z_max):
+        self._z_max = [z_max] if isnumeric(z_max) else z_max
+
+    @property
+    def x_bins(self):
+        """Number of bins in each coarse interval in x, always held as a list."""
+        return self._x_bins
+
+    @x_bins.setter
+    def x_bins(self, x_bins):
+        self._x_bins = [x_bins] if isnumeric(x_bins) else x_bins
+
+    @property
+    def y_bins(self):
+        """Number of bins in each coarse interval in y, always held as a list."""
+        return self._y_bins
+
+    @y_bins.setter
+    def y_bins(self, y_bins):
+        self._y_bins = [y_bins] if isnumeric(y_bins) else y_bins
+
+    @property
+    def z_bins(self):
+        """Number of bins in each coarse interval in z, always held as a list."""
+        return self._z_bins
+
+    @z_bins.setter
+    def z_bins(self, z_bins):
+        self._z_bins = [z_bins] if isnumeric(z_bins) else z_bins
 
     @classmethod
     def from_bounding_box(
-        cls, bounding_box: BoundingBox, resolution: float, extension: float, **kwargs
-    ) -> FluenceMeshTally:
+        cls, bounding_box: BoundingBox, resolution: float, extension: float= 0.0,
+        **kwargs
+    ) -> RectilinearFluenceMesh:
+        """Mesh covering a bounding box, extended on every side.
+
+        Each axis is a single coarse interval, divided into the number of bins
+        which gives a bin width of at most ``resolution``.
+
+        Parameters
+        ----------
+        bounding_box : BoundingBox
+            The box to cover.
+        resolution : float
+            Maximum bin width in cm.
+        extension : float
+            Distance in cm by which the mesh extends beyond the box on every
+            side.
+        **kwargs : Any
+            Passed to the constructor (e.g. ``particles``, ``energies``).
+
+        Returns
+        -------
+        RectilinearFluenceMesh
+            The mesh tally.
+        """
         return cls(
             x_min=bounding_box.x_min - extension,
             x_max=bounding_box.x_max + extension,
-            x_ints=math.ceil(bounding_box.x_length / resolution),
+            x_bins=math.ceil(((2 * extension) + bounding_box.x_length) / resolution),
             y_min=bounding_box.y_min - extension,
             y_max=bounding_box.y_max + extension,
-            y_ints=math.ceil(bounding_box.y_length / resolution),
+            y_bins=math.ceil(((2 * extension) + bounding_box.y_length) / resolution),
             z_min=bounding_box.z_min - extension,
             z_max=bounding_box.z_max + extension,
-            z_ints=math.ceil(bounding_box.z_length / resolution),
+            z_bins=math.ceil(((2 * extension) + bounding_box.z_length) / resolution),
             **kwargs,
         )
 
@@ -559,40 +700,53 @@ class FluenceMeshTally(Tally):
     def mcnp_card(self) -> MCNPCard:
         """MCNP FMESH card with comment, dose function and multiplier sub-cards.
 
+        The mesh is written as a rectilinear (``geom = rec``) mesh. The origin
+        is the lower corner of the mesh and the IMESH, JMESH and KMESH entries
+        are the upper bounds of the coarse intervals in x, y and z.
+
         Raises
         ------
         Exception
             If ``dose_conversion_factors`` is not a two-item list, tuple or
             ndarray.
         """
-        rows = [
+        rows = [["geom = rec"]]
+
+        # lower corner of the mesh
+        rows.append(
             [
                 f"origin = {self.x_min:.{formatting.MCNP_EXP}e} {self.y_min:.{formatting.MCNP_EXP}e} {self.z_min:.{formatting.MCNP_EXP}e}"
             ]
-        ]
+        )
 
+        # i mesh and ints are the x coarse interval upper bounds and the
+        # number of bins in each interval
         rows.append(
             [
                 "imesh",
-                f"{self.x_max:.{formatting.MCNP_EXP}e}",
+                *[f"{v:.{formatting.MCNP_EXP}e}" for v in self._x_max],
                 "iints",
-                *[f"{int(x_int)}" for x_int in self.x_ints],
+                *[f"{int(x_bin)}" for x_bin in self._x_bins],
             ]
         )
+        # j mesh and ints are the y coarse interval upper bounds and the
+        # number of bins in each interval
         rows.append(
             [
                 "jmesh",
-                f"{self.y_max:.{formatting.MCNP_EXP}e}",
+                *[f"{v:.{formatting.MCNP_EXP}e}" for v in self._y_max],
                 "jints",
-                *[f"{int(y_int)}" for y_int in self.y_ints],
+                *[f"{int(y_bin)}" for y_bin in self._y_bins],
             ]
         )
+        # k mesh and ints are the z coarse interval upper bounds and the
+        # number of bins in each interval
         rows.append(
             [
                 "kmesh",
-                f"{self.z_max:.{formatting.MCNP_EXP}e}",
+                *[f"{v:.{formatting.MCNP_EXP}e}" for v in self._z_max],
                 "kints",
-                *[f"{int(z_int)}" for z_int in self.z_ints],
+                *[f"{int(z_bin)}" for z_bin in self._z_bins],
             ]
         )
 
@@ -684,22 +838,489 @@ class FluenceMeshTally(Tally):
 
     @property
     def openmc_tally(self) -> openmc.Tally:
-        """OpenMC tally on a regular mesh with particle, energy and dose filters.
+        """OpenMC tally on a rectilinear mesh with particle, energy and dose filters.
 
-        Only the first entry of each of ``x_ints``, ``y_ints`` and ``z_ints``
-        is used for the mesh dimension. Energies are converted from MeV to eV.
+        The mesh is an ``openmc.RegularMesh`` when each axis is a single coarse
+        interval, and an ``openmc.RectilinearMesh`` otherwise, so that every coarse
+        interval is meshed as in MCNP. Energies are converted from MeV to eV.
 
         Raises
         ------
         Exception
-            If ``dose_conversion_factors`` is badly formatted.
+            If the number of bins and coarse intervals differ along an axis, or
+            ``dose_conversion_factors`` is badly formatted.
         """
         filters = []
 
-        mesh = openmc.RegularMesh()
-        mesh.dimension = [self.x_ints[0], self.y_ints[0], self.z_ints[0]]
-        mesh.lower_left = [self.x_min, self.y_min, self.z_min]
-        mesh.upper_right = [self.x_max, self.y_max, self.z_max]
+        if len(self._x_max) == len(self._y_max) == len(self._z_max) == 1:
+            # one coarse interval per axis is a regular mesh
+            mesh = openmc.RegularMesh()
+            mesh.dimension = [self._x_bins[0], self._y_bins[0], self._z_bins[0]]
+            mesh.lower_left = [self.x_min, self.y_min, self.z_min]
+            mesh.upper_right = [self._x_max[-1], self._y_max[-1], self._z_max[-1]]
+        else:
+            # several coarse intervals need the edges of every bin
+            mesh = openmc.RectilinearMesh()
+            mesh.x_grid = _grid_from_coarse_intervals(self.x_min, self._x_max, self._x_bins)
+            mesh.y_grid = _grid_from_coarse_intervals(self.y_min, self._y_max, self._y_bins)
+            mesh.z_grid = _grid_from_coarse_intervals(self.z_min, self._z_max, self._z_bins)
+
+        mesh_filter = openmc.MeshFilter(mesh)
+
+        particle_filter = openmc.ParticleFilter(
+            self.particles
+        )  # doesn't work for all openmc particles
+
+        filters.extend([particle_filter, mesh_filter])
+
+        openmc_tally = openmc.Tally()
+        openmc_tally.scores = self.openmc_tally_score
+
+        # Comment/name
+        if self.comment:
+            openmc_tally.name = self.comment
+
+        # Energy
+        if self.energies:
+            energy_filter = openmc.EnergyFilter([e * 1e6 for e in self.energies])
+            filters.append(energy_filter)
+
+        if self.dose_conversion_factors:
+            # check format of dose conversion factors
+            if (
+                isinstance(self.dose_conversion_factors, (list, tuple, np.ndarray))
+                and len(self.dose_conversion_factors) == 2
+            ):
+                dose_filter = openmc.EnergyFunctionFilter(
+                    [e * 1e6 for e in self.dose_conversion_factors[0]],
+                    self.dose_conversion_factors[1],
+                )
+                # check dose interpolation method
+                if self.openmc_params.dose_interpolation.lower() not in {
+                    "log-log",
+                    "log-linear",
+                    "linear-log",
+                    "linear-linear",
+                    "histogram",
+                    "quadratic",
+                    "cubic",
+                }:
+                    logger.warning(
+                        f"dose_interpolations for OpenMC should be one of: 'log-log', 'log-linear', 'linear-log', 'linear-linear', 'histogram', 'quadratic', 'cubic'. Not '{self.openmc_params.dose_interpolation}'. Defaulted to 'log-log'"
+                    )
+                    openmc_interpolation = "log-log"
+                else:
+                    openmc_interpolation = self.openmc_params.dose_interpolation
+                dose_filter.interpolation = openmc_interpolation
+                filters.append(dose_filter)
+            else:
+                msg = f"dose_conversion_factors should be a 2d list, tuple of numpy ndarray type, not {type(self.dose_conversion_factors)}"
+                raise Exception(msg)
+
+        openmc_tally.filters = filters
+
+        return openmc_tally
+
+
+
+class FluenceCylindricalMeshTally(Tally):
+    """Cylindrical mesh fluence tally (MCNP FMESH ``geom = cyl``, OpenMC mesh filter).
+
+    The mesh is a cylinder whose base is centred on (``x0``, ``y0``, ``z0``)
+    and whose axis points along ``axis``. Radius and height are measured from
+    that origin and the angle is measured from ``vector``, anticlockwise when
+    looking down the axis towards the origin. Along each of the radial, height
+    and angular directions the mesh is divided into one or more coarse
+    intervals ending at the values in ``radial_max``, ``height_max`` and
+    ``theta_max``. The matching entry of ``radial_bins``, ``height_bins`` or
+    ``theta_bins`` gives the number of equal mesh bins in each coarse interval,
+    as for the MCNP IMESH/IINTS, JMESH/JINTS and KMESH/KINTS entries. Lengths
+    are in cm, angles in radians and energies in MeV.
+
+    Parameters
+    ----------
+    x0 : float, optional
+        x coordinate of the centre of the base of the cylinder, by default 0
+    y0 : float, optional
+        y coordinate of the centre of the base of the cylinder, by default 0
+    z0 : float, optional
+        z coordinate of the centre of the base of the cylinder, by default 0
+    theta_max : float or list[float], optional
+        Upper angle of each coarse interval in radians, measured from
+        ``vector``, up to a full turn (2 pi), by default 2 pi
+    theta_bins : int or list[int], optional
+        Number of mesh bins in each angular coarse interval, one entry per
+        entry of ``theta_max``, by default 1
+    height_max : float or list[float], optional
+        Upper bound of each coarse interval along the axis, measured from the
+        origin, by default 1
+    height_bins : int or list[int], optional
+        Number of mesh bins in each height coarse interval, one entry per entry
+        of ``height_max``, by default 1
+    radial_max : float or list[float], optional
+        Upper radius of each coarse interval, measured from the axis (the first
+        interval starts at a radius of zero), by default 1
+    radial_bins : int or list[int], optional
+        Number of mesh bins in each radial coarse interval, one entry per entry
+        of ``radial_max``, by default 1
+    axis : list[float], optional
+        Direction of the axis of the cylinder (MCNP AXS), by default
+        (0, 0, 1). OpenMC meshes only support the z axis.
+    vector : list[float], optional
+        Direction from which the angle is measured (MCNP VEC), which must not
+        be parallel to ``axis``, by default (1, 0, 0). OpenMC meshes only
+        support the x axis.
+    **kwargs : Any
+        Passed to :class:`Tally`.
+    """
+
+    def __init__(
+        self,
+        x0: float = 0.0,
+        y0: float = 0.0,
+        z0: float = 0.0,
+        theta_max: float | list[float] = math.tau,
+        theta_bins: int | list[int] = 1,
+        height_max: float | list[float] = 1,
+        height_bins: int | list[int] = 1,
+        radial_max: float | list[float] = 1,
+        radial_bins: int | list[int] = 1,
+        axis: list[int] = (0, 0, 1),
+        vector: list[int] = (1, 0, 0),
+        **kwargs: Any,
+    ) -> None:
+        """Initialise the FluenceCylindricalMeshTally."""
+        super().__init__(**kwargs)
+
+        # MCNP tally type 4 is a track length (fluence) tally
+        self.mcnp_tally_designator = 4
+        self.openmc_tally_score = ["flux"]
+
+        # the centre of the base of the cylinder
+        self.x0 = x0
+        self.y0 = y0
+        self.z0 = z0
+
+        # the coarse interval upper bounds and the number of bins in each
+        # interval (a single value is stored as a list). The angles are in
+        # radians
+        self.theta_max: float = theta_max
+        self.theta_bins: int | list[int] = theta_bins
+
+        self.height_max: float | list[float] = height_max
+        self.height_bins: int | list[int] = height_bins
+
+        self.radial_max: float | list[float] = radial_max
+        self.radial_bins: int | list[int] = radial_bins
+
+        # the direction of the axis and the direction from which the angle is
+        # measured
+        self.axis = axis
+        self.vector = vector
+
+    @property
+    def theta_max(self):
+        """Upper angle of each coarse interval in radians, always held as a list."""
+        return self._theta_max
+
+    @theta_max.setter
+    def theta_max(self, theta_max):
+        self._theta_max = [theta_max] if isnumeric(theta_max) else theta_max
+
+    @property
+    def height_max(self):
+        """Upper bound of each height coarse interval, always held as a list."""
+        return self._height_max
+
+    @height_max.setter
+    def height_max(self, height_max):
+        self._height_max = [height_max] if isnumeric(height_max) else height_max
+
+    @property
+    def radial_max(self):
+        """Upper radius of each radial coarse interval, always held as a list."""
+        return self._radial_max
+
+    @radial_max.setter
+    def radial_max(self, radial_max):
+        self._radial_max = [radial_max] if isnumeric(radial_max) else radial_max
+
+    @property
+    def theta_bins(self):
+        """Number of bins in each angular coarse interval, always held as a list."""
+        return self._theta_bins
+
+    @theta_bins.setter
+    def theta_bins(self, theta_bins):
+        self._theta_bins = [theta_bins] if isnumeric(theta_bins) else theta_bins
+
+    @property
+    def height_bins(self):
+        """Number of bins in each height coarse interval, always held as a list."""
+        return self._height_bins
+
+    @height_bins.setter
+    def height_bins(self, height_bins):
+        self._height_bins = [height_bins] if isnumeric(height_bins) else height_bins
+
+    @property
+    def radial_bins(self):
+        """Number of bins in each radial coarse interval, always held as a list."""
+        return self._radial_bins
+
+    @radial_bins.setter
+    def radial_bins(self, radial_bins):
+        self._radial_bins = [radial_bins] if isnumeric(radial_bins) else radial_bins
+
+    @classmethod
+    def from_bounding_box(
+        cls, bounding_box: BoundingBox, resolution_theta: float, 
+        resolution_height: float, resolution_radial: float, extension: float=0.0,
+        **kwargs
+    ) -> FluenceCylindricalMeshTally:
+        """Mesh covering a bounding box, extended on every side.
+
+        The axis is the z axis through the centre of the box in x and y. The
+        mesh covers a full turn and its radius reaches the larger half width of
+        the box in x and y, and its height covers the box in z, each plus the
+        extension. Each direction is a single coarse interval.
+
+        Parameters
+        ----------
+        bounding_box : BoundingBox
+            The box to cover.
+        resolution_theta : float
+            Maximum angular bin width in radians.
+        resolution_height : float
+            Maximum height bin width in cm.
+        resolution_radial : float
+            Maximum radial bin width in cm.
+        extension : float
+            Distance in cm by which the mesh extends beyond the box.
+        **kwargs : Any
+            Passed to the constructor (e.g. ``particles``, ``energies``).
+
+        Returns
+        -------
+        FluenceCylindricalMeshTally
+            The mesh tally.
+        """
+        return cls(
+            x0=bounding_box.x_mid,
+            y0=bounding_box.y_mid,
+            z0=bounding_box.z_min - extension,
+            theta_max=math.tau,
+            theta_bins=math.ceil(math.tau / resolution_theta),
+            height_max = bounding_box.z_max + extension,
+            height_bins = math.ceil(((2.0 * extension) + bounding_box.z_length) / resolution_height),
+            radial_max = (max(bounding_box.x_length, bounding_box.y_length) / 2.0 ) + extension,
+            radial_bins = math.ceil(((max(bounding_box.x_length, bounding_box.y_length) / 2.0 ) + extension) / resolution_radial),
+            **kwargs
+        )
+
+    @property
+    def mcnp_card(self) -> MCNPCard:
+        """MCNP FMESH card with comment, dose function and multiplier sub-cards.
+
+        The mesh is written as a cylindrical (``geom = cyl``) mesh. The origin
+        is the centre of the base of the cylinder, AXS the direction of the
+        axis, VEC the direction from which the angle is measured, and the
+        IMESH, JMESH and KMESH entries the upper bounds of the radial, height
+        and angular coarse intervals. The angles are written as fractions of a
+        turn (0 to 1), as MCNP requires, converted from the radians of
+        ``theta_max``.
+
+        Raises
+        ------
+        Exception
+            If ``dose_conversion_factors`` is not a two-item list, tuple or
+            ndarray.
+        """
+        rows = [["geom = cyl"]]
+
+        # centre of the base of the cylinder
+        rows.append(
+            [
+                f"origin = {self.x0:.{formatting.MCNP_EXP}e} {self.y0:.{formatting.MCNP_EXP}e} {self.z0:.{formatting.MCNP_EXP}e}"
+            ]
+        )
+
+        # direction of the axis of the cylinder
+        rows.append(
+            [
+                f"axs = " + " ".join([f"{v:.{formatting.MCNP_EXP}e}" for v in self.axis])
+            ]
+        )
+
+        # direction from which the angle is measured
+        rows.append(
+            [
+                f"vec = " + " ".join([f"{v:.{formatting.MCNP_EXP}e}" for v in self.vector])
+            ]
+        )
+
+        # i mesh and ints are the radial coarse interval upper bounds (the first
+        # interval starts at the axis) and the number of bins in each interval
+        rows.append(
+            [
+                "imesh",
+                *[f"{v:.{formatting.MCNP_EXP}e}" for v in self._radial_max],
+                "iints",
+                *[f"{int(radial_bin)}" for radial_bin in self._radial_bins],
+            ]
+        )
+
+        # j mesh and ints are the upper bounds along the axis, measured from the
+        # origin, and the number of bins in each interval
+        rows.append(
+            [
+                "jmesh",
+                *[f"{v:.{formatting.MCNP_EXP}e}" for v in self._height_max],
+                "jints",
+                *[f"{int(radial_bin)}" for radial_bin in self._height_bins],
+            ]
+        )
+
+        # k mesh and ints are the angular coarse interval upper bounds and the
+        # number of bins in each interval. MCNP takes the angles in revolutions
+        # (0 to 1), not radians or degrees, so convert from radians
+        rows.append(
+            [
+                "kmesh",
+                *[f"{v/(2.0 * math.pi):.{formatting.MCNP_EXP}e}" for v in self._theta_max],
+                "kints",
+                *[f"{int(radial_bin)}" for radial_bin in self._theta_bins],
+            ]
+        )
+
+        particles = " ".join(
+            [MCNP_PARTICLE_DESIGNATORS[p.lower()].upper() for p in self.particles]
+        )
+
+        if self.energies:
+            rows.append(["emesh"])
+            rows.append([*[f"{v:.{formatting.MCNP_DP}e}" for v in self.energies]])
+
+        mcnp_card = MCNPCard(
+            f"FMESH{self.number}{self.mcnp_tally_designator}:{particles}", rows
+        )
+
+        # comment
+        if self.comment:
+            mcnp_card.add_subcard(
+                MCNPCard(
+                    f"FC{self.number}{self.mcnp_tally_designator}", [[self.comment]]
+                )
+            )
+
+        if self.dose_conversion_factors:
+            # check format of dose conversion factors
+            if (
+                isinstance(self.dose_conversion_factors, (list, tuple, np.ndarray))
+                and len(self.dose_conversion_factors) == 2
+            ):
+                # check dose interpolation method
+                if self.mcnp.dose_interpolation.lower() not in {
+                    "log-log",
+                    "log-linear",
+                    "linear-log",
+                    "linear-linear",
+                }:
+                    logger.warning(
+                        f"dose_interpolations for MCNP should be one of: 'log-log', 'log-linear', 'linear-log', 'linear-linear'. Not '{self.mcnp.dose_interpolation}'. Defaulted to 'log-log'"
+                    )
+                    mcnp_interpolation = "log-log"
+                else:
+                    mcnp_interpolation = self.mcnp.dose_interpolation
+                a_interpolation = mcnp_interpolation[:3].upper()
+                b_interpolation = mcnp_interpolation.split("-")[1][:3].upper()
+                rows_de_df = [
+                    [
+                        f"de{self.number}{self.mcnp_tally_designator: <{formatting.MCNP_EXP + 3}}",
+                        f"df{self.number}{self.mcnp_tally_designator}",
+                    ]
+                ]
+                rows_de_df.append(
+                    [
+                        f"{a_interpolation: <{formatting.MCNP_EXP + 6}}",
+                        f"{b_interpolation}",
+                    ]
+                )
+                for energy, dose_factor in zip(*self.dose_conversion_factors):
+                    rows_de_df.append(
+                        [
+                            f"{energy:.{formatting.MCNP_EXP}e}",
+                            f"{dose_factor:.{formatting.MCNP_EXP}e}",
+                        ]
+                    )
+
+                mcnp_card.add_subcard(MCNPCard("#", rows_de_df))
+            else:
+                msg = f"dose_conversion_factors should be a 2d list, tuple of numpy ndarray type, not {type(self.dose_conversion_factors)}"
+                raise Exception(msg)
+
+        # multiplier
+        if self.mcnp.multiplier:
+            if isinstance(self.mcnp.multiplier, (list, tuple)):
+                multiplier_as_string = [
+                    f"{v:.{formatting.MCNP_DP}}" if isinstance(v, float) else f"{v}"
+                    for v in self.mcnp.multiplier
+                ]
+            else:
+                multiplier_as_string = [
+                    f"{self.mcnp.multiplier:.{formatting.MCNP_DP}e}"
+                ]
+            mcnp_card.add_subcard(
+                MCNPCard(
+                    f"FM{self.number}{self.mcnp_tally_designator}",
+                    [multiplier_as_string],
+                )
+            )
+
+        return mcnp_card
+
+    @property
+    def openmc_tally(self) -> openmc.Tally:
+        """OpenMC tally on a cylindrical mesh with particle, energy and dose filters.
+
+        The radial, height and angular grids start at zero, relative to the origin
+        of the mesh, and contain every bin edge of every coarse interval. Energies
+        are converted from MeV to eV.
+
+        OpenMC cylindrical meshes can only have their axis along z and measure the
+        angle from the x axis, so any other ``axis`` or ``vector`` is not supported.
+
+        Raises
+        ------
+        Exception
+            If ``axis`` is not along +z, ``vector`` is not along +x, the number of
+            bins and coarse intervals differ along a direction, or
+            ``dose_conversion_factors`` is badly formatted.
+        """
+        # openmc meshes cannot be rotated
+        for name, direction, openmc_direction in (
+            ("axis", self.axis, (0.0, 0.0, 1.0)),
+            ("vector", self.vector, (1.0, 0.0, 0.0)),
+        ):
+            unit_direction = np.asarray(direction, dtype=float) / np.linalg.norm(direction)
+            if not np.allclose(unit_direction, openmc_direction):
+                msg = (
+                    f"OpenMC cylindrical meshes only support {name} = {openmc_direction}, "
+                    f"not {tuple(direction)}"
+                )
+                raise Exception(msg)
+
+        filters = []
+
+        # the mesh grids are relative to the origin of the mesh. The radial and
+        # angular grids start at zero, as for MCNP, and the angles are already in
+        # radians
+        mesh = openmc.CylindricalMesh(
+            r_grid=_grid_from_coarse_intervals(0.0, self._radial_max, self._radial_bins),
+            z_grid=_grid_from_coarse_intervals(0.0, self._height_max, self._height_bins),
+            phi_grid=_grid_from_coarse_intervals(0.0, self._theta_max, self._theta_bins),
+            origin=(self.x0, self.y0, self.z0),
+        )
 
         mesh_filter = openmc.MeshFilter(mesh)
 

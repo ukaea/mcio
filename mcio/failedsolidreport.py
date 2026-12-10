@@ -34,7 +34,11 @@ try:
         _get_ocp_surface_from_ocp_face,
         extract_ocp_shape_type_from_shape,
     )
-    from .ocpproperties import _surface_area_of_ocp_solids, _volume_of_ocp_solids
+    from .ocpproperties import (
+        _surface_area_of_ocp_solids,
+        _volume_of_ocp_solids,
+        _is_outside_face_of_degenerate_torus
+    )
 except ImportError:
     pass
 
@@ -257,7 +261,7 @@ def geometry_summary(solid: Any) -> dict[str, Any]:
             elif abs(semi_angle) < NEAR_CYLINDRICAL_CONE_DEGREES:
                 near_cylindrical.append(entry)
         elif isinstance(surface, Geom_ToroidalSurface):
-            if surface.MinorRadius() > surface.MajorRadius():
+            if _is_outside_face_of_degenerate_torus(face, surface):
                 degenerate_tori.append(
                     {
                         "major_radius": surface.MajorRadius(),
