@@ -61,10 +61,10 @@ def run_decompose(args: argparse.Namespace) -> None:
         decomposer.tallies_from_json(args.tallies)
 
     # write output files for mcnp
-    decomposer.model.mcnp._prdmp_intervals = 100
-    decomposer.model.mcnp._void = True
+    decomposer.model._mcnp._prdmp_intervals = 100
+    decomposer.model._mcnp._void = True
     if args.xsdir:
-        decomposer.model.mcnp.xsdir = args.xsdir
+        decomposer.model._mcnp.xsdir = args.xsdir
     decomposer.model.write_mcnp(args.output_mcnp)
 
     # save decompose params
@@ -81,60 +81,61 @@ def run_decompose(args: argparse.Namespace) -> None:
         decomposer.model.write_openmc(args.output_openmc)
 
     # debugging
-    for i, decomposition_solid in enumerate(decomposer.decomposition_solids, start=1):
-        n_split_solids = len(decomposition_solid.split_solids)
-        if n_split_solids > decomposer.decom_params.debug_large_number_of_split_solids:
-            step_file_writer = STEPFileWriter(decomposer.decom_params)
-            step_file_writer.add_solids(
-                [decomposition_solid.original_solid], "original_solid"
-            )
-            step_file_writer.add_solids(
-                [
-                    split_solid.split_solid
-                    for split_solid in decomposition_solid.split_solids
-                ],
-                "split_solids",
-            )
-            output_path = step_file_writer.write(
+    if logger.level <= 10:
+        for i, decomposition_solid in enumerate(decomposer.decomposition_solids, start=1):
+            n_split_solids = len(decomposition_solid.split_solids)
+            if n_split_solids > decomposer.decom_params.debug_large_number_of_split_solids:
+                step_file_writer = STEPFileWriter(decomposer.decom_params)
+                step_file_writer.add_solids(
+                    [decomposition_solid.original_solid], "original_solid"
+                )
+                step_file_writer.add_solids(
+                    [
+                        split_solid.split_solid
+                        for split_solid in decomposition_solid.split_solids
+                    ],
+                    "split_solids",
+                )
+                output_path = step_file_writer.write(
+                    os.path.join(
+                        decomposer.decom_params.debug_large_number_of_split_solids_directory,
+                        f"solid_{i}_split_solids_{n_split_solids}.stp",
+                    )
+                )
+                logger.info(
+                    f"solid_{i} produced {n_split_solids} split solids - see {output_path}"
+                )
+
+            if (
+                decomposition_solid.profile_time_decomposition
+                > decomposer.decom_params.debug_long_conversion_time
+            ):
+                step_file_writer = STEPFileWriter(decomposer.decom_params)
+                step_file_writer.add_solids(
+                    [decomposition_solid.original_solid], "original_solid"
+                )
+                step_file_writer.add_solids(
+                    [
+                        split_solid.split_solid
+                        for split_solid in decomposition_solid.split_solids
+                    ],
+                    "split_solids",
+                )
+                output_path = step_file_writer.write(
+                    os.path.join(
+                        decomposer.decom_params.debug_long_conversion_time_directory,
+                        f"solid_{i}_time_{decomposition_solid.profile_time_decomposition:.2e}.stp",
+                    )
+                )
+                logger.info(
+                    f"solid_{i} produced {n_split_solids} split solids - see {output_path}"
+                )
+
+            output_path = decomposition_solid.save(
                 os.path.join(
-                    decomposer.decom_params.debug_large_number_of_split_solids_directory,
-                    f"solid_{i}_split_solids_{n_split_solids}.stp",
+                    decomposer.decom_params.debug_save_solid, f"decomposed_solid_{i}.stp"
                 )
             )
-            logger.info(
-                f"solid_{i} produced {n_split_solids} split solids - see {output_path}"
-            )
-
-        if (
-            decomposition_solid.profile_time_decomposition
-            > decomposer.decom_params.debug_long_conversion_time
-        ):
-            step_file_writer = STEPFileWriter(decomposer.decom_params)
-            step_file_writer.add_solids(
-                [decomposition_solid.original_solid], "original_solid"
-            )
-            step_file_writer.add_solids(
-                [
-                    split_solid.split_solid
-                    for split_solid in decomposition_solid.split_solids
-                ],
-                "split_solids",
-            )
-            output_path = step_file_writer.write(
-                os.path.join(
-                    decomposer.decom_params.debug_long_conversion_time_directory,
-                    f"solid_{i}_time_{decomposition_solid.profile_time_decomposition:.2e}.stp",
-                )
-            )
-            logger.info(
-                f"solid_{i} produced {n_split_solids} split solids - see {output_path}"
-            )
-
-        output_path = decomposition_solid.save(
-            os.path.join(
-                decomposer.decom_params.debug_save_solid, f"decomposed_solid_{i}.step"
-            )
-        )
 
     # save void octree
     if args.save_voids:
@@ -181,7 +182,7 @@ def run_decompose(args: argparse.Namespace) -> None:
             if cell.material:
                 cell.material.strip_isotopes(ADVANTG_MISSING_ISOTOPES)
 
-        decomposer.model.mcnp.xsdir = args.xsdir_advantg
+        decomposer.model._mcnp.xsdir = args.xsdir_advantg
         decomposer.model.write_mcnp(args.output_mcnp_advantg)
 
     print(f'total time taken: {time.time() - time_start:.1f} seconds')

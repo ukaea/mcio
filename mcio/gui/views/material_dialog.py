@@ -41,15 +41,24 @@ class MaterialDialog(QDialog):
         current: str | None,
         n_solids: int,
         parent: QWidget | None = None,
+        start: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Material")
         self.resize(520, 560)
         self.assignments = assignments
         self.key: str | None = current
+        # "copy" or "new" while a material is being made, otherwise None
+        self._creating: str | None = None
 
         layout = QVBoxLayout(self)
-        what = "the selected solid" if n_solids == 1 else f"{n_solids} selected solids"
+        what = (
+            "no solids (a material is only added)"
+            if n_solids == 0
+            else "the selected solid"
+            if n_solids == 1
+            else f"{n_solids} selected solids"
+        )
         layout.addWidget(QLabel(f"Material of {what}"))
 
         self.choice = QComboBox()
@@ -57,7 +66,19 @@ class MaterialDialog(QDialog):
         for key, label in assignments.labels():
             self.choice.addItem(label, key)
         form = QFormLayout()
-        form.addRow("Material", self.choice)
+        pick = QHBoxLayout()
+        pick.addWidget(self.choice, 1)
+        self.copy_button = QPushButton("Copy")
+        self.copy_button.setToolTip(
+            "Make a new material from the chosen one, with its own name and number"
+        )
+        self.copy_button.clicked.connect(self.start_copy)
+        self.new_button = QPushButton("New…")
+        self.new_button.setToolTip("Make a new material from nothing")
+        self.new_button.clicked.connect(self.start_new)
+        pick.addWidget(self.copy_button)
+        pick.addWidget(self.new_button)
+        form.addRow("Material", pick)
 
         self.name = QLineEdit()
         form.addRow("Name", self.name)
@@ -116,6 +137,10 @@ class MaterialDialog(QDialog):
         index = self.choice.findData(VOID if current is None else current)
         self.choice.setCurrentIndex(max(index, 0))
         self._show_choice()
+        if start == "copy":
+            self.start_copy()
+        elif start == "new":
+            self.start_new()
 
     # ---------------------------------------------------------------- showing
 
@@ -124,6 +149,8 @@ class MaterialDialog(QDialog):
         return None if key == VOID else key
 
     def _show_choice(self) -> None:
+        self._creating = None
+        self.copy_button.setEnabled(self._base_key() is not None)
         key = self._base_key()
         material = None if key is None else self.assignments.materials[key]
         editable = material is not None
@@ -143,6 +170,36 @@ class MaterialDialog(QDialog):
             self.name.clear()
             self.density.setValue(0.0)
         self.table.blockSignals(False)
+        self._update_note()
+
+    def start_copy(self) -> None:
+        """Start a new material as a copy of the chosen one: it is made when the
+        dialog is accepted, even if nothing is changed."""
+        if self._base_key() is None:
+            return
+        self._creating = "copy"
+        self.name.setText(f"{self.name.text().strip() or 'material'} copy")
+        self.name.setFocus()
+        self.name.selectAll()
+        self._update_note()
+
+    def start_new(self) -> None:
+        """Start a new material with an empty composition (it is made when the
+        dialog is accepted)."""
+        self._creating = "new"
+        for widget in (self.name, self.density, self.unit, self.fraction_type):
+            widget.setEnabled(True)
+        self.table.setEnabled(True)
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
+        self.table.blockSignals(False)
+        self.name.setText("new material")
+        self.density.setValue(1.0)
+        self.unit.setCurrentText(DENSITY_UNITS[0])
+        self.fraction_type.setCurrentText(FRACTION_TYPES[0])
+        self._add_row("", 0.0)
+        self.name.setFocus()
+        self.name.selectAll()
         self._update_note()
 
     def _add_row(self, component: str, fraction: float) -> None:
@@ -176,6 +233,8 @@ class MaterialDialog(QDialog):
         return out
 
     def _changed(self) -> bool:
+        if self._creating is not None:
+            return True
         key = self._base_key()
         if key is None:
             return False
@@ -193,7 +252,17 @@ class MaterialDialog(QDialog):
         )
 
     def _update_note(self) -> None:
-        if self._base_key() is None:
+        if self._creating == "new":
+            self.note.setText(
+                "A new material is made, with the next free material number, "
+                "and given to the solids."
+            )
+        elif self._creating == "copy":
+            self.note.setText(
+                "A copy of this material is made, with the next free material "
+                "number, and given to the solids. The original is left as it is."
+            )
+        elif self._base_key() is None:
             self.note.setText("The cells of the solids will be void.")
         elif self._changed():
             self.note.setText(
@@ -206,7 +275,7 @@ class MaterialDialog(QDialog):
 
     def _accept(self) -> None:
         key = self._base_key()
-        if key is None or not self._changed():
+        if self._creating != "new" and (key is None or not self._changed()):
             self.key = key
             self.accept()
             return
@@ -216,7 +285,7 @@ class MaterialDialog(QDialog):
                 raise ValueError("the composition is empty")
             name = self.name.text().strip() or "material"
             self.key = self.assignments.add_copy(
-                key,
+                None if self._creating == "new" else key,
                 name,
                 self.density.value(),
                 self.unit.currentText(),

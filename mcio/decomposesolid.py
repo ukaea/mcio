@@ -57,6 +57,7 @@ from .ocpfilereadwrite import (
 from .ocpproperties import (
     _volume_of_ocp_solids,
     ocp_face_params_as_string,
+    _is_outside_face_of_degenerate_torus
 )
 from .ocprepair import _fix_inexact_edges, _shape_fix_solid, _unify_same_domains
 from .profile import function_timer
@@ -289,10 +290,8 @@ def _unsupported_surface_types(solid: TopoDS_Solid) -> dict[str, int]:
         name = type(surface).__name__
         if name not in SUPPORTED_SURFACES:
             counts[name] = counts.get(name, 0) + 1
-        elif (
-            isinstance(surface, Geom_ToroidalSurface)
-            and surface.MinorRadius() > surface.MajorRadius()
-        ):
+        
+        elif _is_outside_face_of_degenerate_torus(face, surface):
             counts[DEGENERATE_TORUS] = counts.get(DEGENERATE_TORUS, 0) + 1
     return counts
 

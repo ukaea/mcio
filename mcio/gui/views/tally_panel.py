@@ -3,12 +3,13 @@ hide it in the 3D view, and buttons to add, edit, remove, load and save them."""
 
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QPixmap, QIcon
+from PySide6.QtGui import QBrush, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -33,6 +34,7 @@ from ..tallies import (
     save_tallies,
 )
 from .tally_dialog import TallyDialog
+
 
 def _swatch(rgb: tuple[int, int, int]) -> QIcon:
     pixmap = QPixmap(12, 12)
@@ -268,6 +270,7 @@ class TallyPanel(QWidget):
         dialog = TallyDialog(
             spec,
             describe=self.describe,
+            bounds_of=self.bounds_of,
             labels=labels if len(labels) > 1 else None,
             title="Add tally",
             parent=self,
@@ -277,7 +280,13 @@ class TallyPanel(QWidget):
         made = dialog.spec()
         if len(labels) > 1:
             specs = [
-                replace(made, label=label, particles=list(made.particles), extra=dict(made.extra))
+                replace(
+                    made,
+                    label=label,
+                    particles=list(made.particles),
+                    params=copy.deepcopy(made.params),
+                    extra=dict(made.extra),
+                )
                 for label in labels
             ]
         else:
@@ -308,7 +317,11 @@ class TallyPanel(QWidget):
             return
         row = rows[0]
         dialog = TallyDialog(
-            self.specs[row], describe=self.describe, title="Edit tally", parent=self
+            self.specs[row],
+            describe=self.describe,
+            bounds_of=self.bounds_of,
+            title="Edit tally",
+            parent=self,
         )
         if dialog.exec() != TallyDialog.Accepted:
             return
@@ -383,10 +396,12 @@ class TallyPanel(QWidget):
 
     def overlays(self) -> list[dict]:
         """What the 3D view draws: for each shown tally its colour and either
-        the mesh (lower, upper, voxels) or the solids of the cells tallied."""
+        the mesh (a ``MeshGrid``) or the solids of the cells tallied."""
         out = []
         for row, (spec, resolved) in enumerate(zip(self.specs, self.resolved)):
-            if not spec.visible or not resolved.solids:
+            # a mesh with its own bounds is drawn without matching a solid
+            explicit_mesh = spec.is_mesh and not spec.resolution
+            if not spec.visible or not (resolved.solids or explicit_mesh):
                 continue
             overlay = {
                 "name": spec.display_name,

@@ -18,7 +18,10 @@ from pathlib import Path
 
 import numpy as np
 
+from mcio.gui.meshes import MeshGrid, edges_from_intervals
+
 MESH = "fluencemeshtally"
+CYLINDRICAL_MESH = "fluencecylindricalmeshtally"
 VOLUME_FLUENCE = "volumefluencetally"
 ENERGY_DEPOSITION = "energydepositiontally"
 PULSE_HEIGHT = "pulseheighttally"
@@ -27,7 +30,8 @@ SURFACE_CURRENT = "surfacecurrent"
 
 # the tally types of the json, with the name shown in the GUI
 TALLY_TYPES: dict[str, str] = {
-    MESH: "Mesh flux",
+    MESH: "Mesh flux (rectilinear)",
+    CYLINDRICAL_MESH: "Mesh flux (cylindrical)",
     VOLUME_FLUENCE: "Cell flux",
     ENERGY_DEPOSITION: "Energy deposition",
     PULSE_HEIGHT: "Pulse height",
@@ -39,7 +43,7 @@ CELL_TYPES = (VOLUME_FLUENCE, ENERGY_DEPOSITION, PULSE_HEIGHT)
 # the json cannot name surfaces, so these are listed but cannot be drawn
 SURFACE_TYPES = (SURFACE_FLUENCE, SURFACE_CURRENT)
 # the types the GUI adds (the others can be read from a json)
-ADDABLE_TYPES = (MESH, VOLUME_FLUENCE, ENERGY_DEPOSITION, PULSE_HEIGHT)
+ADDABLE_TYPES = (MESH, CYLINDRICAL_MESH, VOLUME_FLUENCE, ENERGY_DEPOSITION, PULSE_HEIGHT)
 
 DEFAULT_PARTICLES = ["neutron"]
 DEFAULT_RESOLUTION = 10.0
@@ -56,9 +60,27 @@ PALETTE: list[tuple[int, int, int]] = [
     (100, 116, 139),  # slate
 ]
 
-# the mesh bounds, as the API names them
+# the mesh parameters, as the API names them. A rectilinear mesh starts at the
+# lower corner and each axis has one or more coarse intervals, which end at the
+# values of the _max list and are divided into the matching number of _bins
+RECT_SCALARS = ("x_min", "y_min", "z_min")
+RECT_LISTS = ("x_max", "y_max", "z_max", "x_bins", "y_bins", "z_bins")
+# a cylindrical mesh has the origin and directions, then the same for the
+# radius, height and angle (theta, in radians)
+CYL_SCALARS = ("x0", "y0", "z0")
+CYL_VECTORS = ("axis", "vector")
+CYL_LISTS = (
+    "radial_max",
+    "radial_bins",
+    "height_max",
+    "height_bins",
+    "theta_max",
+    "theta_bins",
+)
 BOUND_KEYS = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
-INTERVAL_KEYS = ("x_ints", "y_ints", "z_ints")
+# the older keys for the number of bins
+LEGACY_INTERVAL_KEYS = {"x_ints": "x_bins", "y_ints": "y_bins", "z_ints": "z_bins"}
+PARAM_KEYS = (*RECT_SCALARS, *RECT_LISTS, *CYL_SCALARS, *CYL_VECTORS, *CYL_LISTS)
 # the json keys the GUI handles itself; any others are kept and written back
 KNOWN_KEYS = {
     "tally_type",
@@ -67,8 +89,34 @@ KNOWN_KEYS = {
     "energies",
     "resolution",
     "extension",
-    *BOUND_KEYS,
-    *INTERVAL_KEYS,
+    *PARAM_KEYS,
+    *LEGACY_INTERVAL_KEYS,
+}
+
+# the mesh a type of tally has when it has no parameters
+DEFAULT_RECTILINEAR: dict = {
+    "x_min": 0.0,
+    "y_min": 0.0,
+    "z_min": 0.0,
+    "x_max": [1.0],
+    "y_max": [1.0],
+    "z_max": [1.0],
+    "x_bins": [1],
+    "y_bins": [1],
+    "z_bins": [1],
+}
+DEFAULT_CYLINDER: dict = {
+    "x0": 0.0,
+    "y0": 0.0,
+    "z0": 0.0,
+    "axis": [0.0, 0.0, 1.0],
+    "vector": [1.0, 0.0, 0.0],
+    "radial_max": [1.0],
+    "radial_bins": [1],
+    "height_max": [1.0],
+    "height_bins": [1],
+    "theta_max": [math.tau],
+    "theta_bins": [1],
 }
 
 
@@ -121,16 +169,22 @@ class TallySpec:
     energies : list[float] | None
         Energy bounds in MeV when not from a group structure.
     resolution : float | None
-        Voxel size (cm) of a mesh tally over the bounding box of the matched
-        solids. None when the bounds and intervals are given in ``extra``.
+        Voxel size (cm) of a rectilinear mesh tally over the bounding box of the
+        matched solids. None when the mesh is given in ``params``.
     extension : float
         Distance (cm) the mesh is grown beyond the bounding box, only used with
         ``resolution``.
+    params : dict
+        The explicit mesh of a mesh tally, with the keys of the API: the lower
+        corner and, for each axis, lists of coarse interval upper bounds and
+        bins (rectilinear), or the origin, axis, vector and lists of radial,
+        height and theta (radians) upper bounds and bins (cylindrical). Empty
+        for a rectilinear mesh from a ``resolution``.
     visible : bool
         Whether the tally is drawn. Not part of the json.
     extra : dict
-        Any other json entries (mesh bounds and intervals, a multiplier or dose
-        factors, ...), kept and written back unchanged.
+        Any other json entries (a multiplier or dose factors, ...), kept and
+        written back unchanged.
     """
 
     label: str
@@ -141,12 +195,17 @@ class TallySpec:
     energies: list[float] | None = None
     resolution: float | None = DEFAULT_RESOLUTION
     extension: float = 0.0
+    params: dict = field(default_factory=dict)
     visible: bool = True
     extra: dict = field(default_factory=dict)
 
     @property
     def is_mesh(self) -> bool:
-        return self.tally_type == MESH
+        return self.tally_type in (MESH, CYLINDRICAL_MESH)
+
+    @property
+    def is_cylindrical(self) -> bool:
+        return self.tally_type == CYLINDRICAL_MESH
 
     @property
     def type_name(self) -> str:
@@ -191,13 +250,16 @@ class TallySpec:
             if self.resolution and not self.extension:
                 data["resolution"] = self.resolution
             elif self.resolution and bounds is not None:
-                lower, upper, dims = mesh_geometry(self, bounds)
+                # the json cannot grow a resolution mesh, so write the grown one
+                grid = mesh_geometry(self, bounds)
                 for i, axis in enumerate("xyz"):
-                    data[f"{axis}_min"] = float(lower[i])
-                    data[f"{axis}_max"] = float(upper[i])
-                    data[f"{axis}_ints"] = int(dims[i])
+                    data[f"{axis}_min"] = float(grid.edges[i][0])
+                    data[f"{axis}_max"] = float(grid.edges[i][-1])
+                    data[f"{axis}_bins"] = int(len(grid.edges[i]) - 1)
             elif self.resolution:
                 data["resolution"] = self.resolution
+            else:
+                data.update(_params_to_json(self.params))
         data.update(self.extra)
         return data
 
@@ -221,15 +283,23 @@ class TallySpec:
         energies = data.get("energies")
         group = matching_group_structure(energies)
         extra = {k: v for k, v in data.items() if k not in KNOWN_KEYS}
-        explicit = {k: data[k] for k in (*BOUND_KEYS, *INTERVAL_KEYS) if k in data}
         resolution = data.get("resolution")
+        params: dict = {}
         if tally_type == MESH:
-            if resolution is None and not explicit:
-                resolution = DEFAULT_RESOLUTION
-            if resolution is None:
-                # explicit bounds and intervals, written back as they are (a
-                # resolution replaces them, as in the API)
-                extra.update(explicit)
+            explicit = _params_from_json(data, RECT_SCALARS, RECT_LISTS)
+            if resolution is not None or not explicit:
+                # a resolution replaces the bounds, as in the API
+                if resolution is None:
+                    resolution = DEFAULT_RESOLUTION
+            else:
+                params = {**DEFAULT_RECTILINEAR, **explicit}
+                resolution = None
+        elif tally_type == CYLINDRICAL_MESH:
+            params = {
+                **DEFAULT_CYLINDER,
+                **_params_from_json(data, CYL_SCALARS, CYL_LISTS, CYL_VECTORS),
+            }
+            resolution = None
         else:
             resolution = None
         return cls(
@@ -241,8 +311,59 @@ class TallySpec:
             energies=None if group is not None or not energies else list(energies),
             resolution=None if resolution is None else float(resolution),
             extension=float(data.get("extension", 0.0)),
+            params=params,
             extra=extra,
         )
+
+
+def _as_list(value) -> list:
+    """A number or a list of numbers, as a list."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
+def _params_from_json(
+    data: dict,
+    scalars: tuple[str, ...],
+    lists: tuple[str, ...],
+    vectors: tuple[str, ...] = (),
+) -> dict:
+    """The mesh parameters present in a json entry, a number or a list read as
+    a list, and the older ``_ints`` keys read as ``_bins``."""
+    data = dict(data)
+    for old, new in LEGACY_INTERVAL_KEYS.items():
+        if old in data and new not in data:
+            data[new] = data[old]
+    params: dict = {}
+    for key in scalars:
+        if key in data:
+            params[key] = float(data[key])
+    for key in vectors:
+        if key in data:
+            params[key] = [float(v) for v in data[key]]
+    for key in lists:
+        if key in data:
+            numbers = _as_list(data[key])
+            if key.endswith("_bins"):
+                params[key] = [int(v) for v in numbers]
+            else:
+                params[key] = [float(v) for v in numbers]
+    return params
+
+
+def _params_to_json(params: dict) -> dict:
+    """Mesh parameters as written to the json: one coarse interval as a plain
+    number, several as a list."""
+    out: dict = {}
+    for key, value in params.items():
+        if key in CYL_VECTORS:
+            out[key] = [float(v) for v in value]
+        elif isinstance(value, (list, tuple)):
+            out[key] = value[0] if len(value) == 1 else list(value)
+        else:
+            out[key] = value
+    return out
 
 
 def load_tallies(path: str | Path) -> list[TallySpec]:
@@ -327,42 +448,44 @@ def union_bbox(boxes: np.ndarray, indices: list[int]) -> np.ndarray | None:
     )
 
 
-def mesh_geometry(
-    spec: TallySpec, bounds: np.ndarray | None
-) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Lower corner, upper corner and number of voxels of a mesh tally.
+def mesh_geometry(spec: TallySpec, bounds: np.ndarray | None) -> MeshGrid | None:
+    """The voxels of a mesh tally.
 
-    From the bounding box of the matched solids when the tally has a
-    ``resolution`` (as the API does, plus the extension), otherwise from the
-    explicit bounds and intervals of the tally. None when the mesh cannot be
-    worked out (no solids match, or a bound is missing).
+    A rectilinear mesh with a ``resolution`` is made from the bounding box of
+    the matched solids (as the API does, plus the extension), otherwise the mesh
+    comes from the parameters of the tally. None when the mesh cannot be worked
+    out (no solids match, or a bound or the number of bins is not valid).
     """
-    if spec.resolution:
-        if bounds is None:
-            return None
-        lower = np.array([bounds[0], bounds[2], bounds[4]]) - spec.extension
-        upper = np.array([bounds[1], bounds[3], bounds[5]]) + spec.extension
-        dims = np.array(
-            [max(1, math.ceil((u - lo) / spec.resolution)) for lo, u in zip(lower, upper)]
-        )
-        return lower, upper, dims
-    extra = spec.extra
     try:
-        lower = np.array([float(extra.get(f"{a}_min", 0.0)) for a in "xyz"])
-        upper = np.array([float(extra.get(f"{a}_max", 1.0)) for a in "xyz"])
-        dims = np.array([_first_int(extra.get(f"{a}_ints", 1)) for a in "xyz"])
-    except (TypeError, ValueError):
+        if spec.is_cylindrical:
+            p = {**DEFAULT_CYLINDER, **spec.params}
+            return MeshGrid.cylindrical(
+                edges_from_intervals(0.0, p["radial_max"], p["radial_bins"]),
+                edges_from_intervals(0.0, p["height_max"], p["height_bins"]),
+                edges_from_intervals(0.0, p["theta_max"], p["theta_bins"]),
+                origin=(p["x0"], p["y0"], p["z0"]),
+                axis=p["axis"],
+                vector=p["vector"],
+            )
+        if spec.resolution:
+            if bounds is None:
+                return None
+            edges = []
+            for i in range(3):
+                lower = float(bounds[2 * i]) - spec.extension
+                upper = float(bounds[2 * i + 1]) + spec.extension
+                n = max(1, math.ceil((upper - lower) / spec.resolution))
+                edges.append(edges_from_intervals(lower, [upper], [n]))
+            return MeshGrid.rectilinear(*edges)
+        p = {**DEFAULT_RECTILINEAR, **spec.params}
+        return MeshGrid.rectilinear(
+            *[
+                edges_from_intervals(p[f"{a}_min"], p[f"{a}_max"], p[f"{a}_bins"])
+                for a in "xyz"
+            ]
+        )
+    except (TypeError, ValueError, KeyError, IndexError):
         return None
-    if np.any(upper <= lower) or np.any(dims < 1):
-        return None
-    return lower, upper, dims
-
-
-def _first_int(value) -> int:
-    """The API uses the first entry when the intervals are a list."""
-    if isinstance(value, (list, tuple)):
-        value = value[0]
-    return int(value)
 
 
 @dataclass
@@ -372,11 +495,11 @@ class ResolvedTally:
     spec: TallySpec
     solids: list[int]
     bounds: np.ndarray | None
-    mesh: tuple[np.ndarray, np.ndarray, np.ndarray] | None
+    mesh: MeshGrid | None
 
     @property
     def n_voxels(self) -> int:
-        return 0 if self.mesh is None else int(np.prod(self.mesh[2]))
+        return 0 if self.mesh is None else self.mesh.n_cells
 
     def describe(self) -> str:
         """Text for the tally panel."""
@@ -387,12 +510,7 @@ class ResolvedTally:
         else:
             lines.append(f"{len(self.solids)} solids")
         if spec.is_mesh and self.mesh is not None:
-            lower, upper, dims = self.mesh
-            lines.append(
-                f"{dims[0]} x {dims[1]} x {dims[2]} = {self.n_voxels} voxels "
-                f"(x {lower[0]:.4g} to {upper[0]:.4g}, y {lower[1]:.4g} to "
-                f"{upper[1]:.4g}, z {lower[2]:.4g} to {upper[2]:.4g} cm)"
-            )
+            lines.append(self.mesh.describe())
         elif spec.is_mesh and self.solids:
             lines.append("the mesh bounds are not defined")
         if spec.tally_type in SURFACE_TYPES:
