@@ -508,6 +508,7 @@ class Model:
 
         return output
 
+    @check_folder_exists_for_file_path("output_filename")
     def write_serpent(self, output_filename: str | os.PathLike) -> None:
         """Write the model as a Serpent2 input file.
 
@@ -575,6 +576,7 @@ class Model:
         # return model
         return self._openmc_model
 
+    @check_folder_exists_for_file_path("output_folder")
     def write_openmc(
         self, output_folder: str | os.PathLike = os.path.join("output", "openmc")
     ) -> None:
@@ -619,6 +621,7 @@ class Model:
         # return root tag as string
         return root_tag.get_string
 
+    @check_folder_exists_for_file_path("output_filename")
     def write_gdml(self, output_filename: str | os.PathLike) -> None:
         """Write the model as a GDML file.
 

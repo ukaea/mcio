@@ -10,6 +10,7 @@ import os
 
 from .checkvals import numbers_to_strings
 from .formatting import formatting
+from .utils import check_folder_exists_for_file_path
 
 
 class AdvantgCard:
@@ -664,6 +665,7 @@ class Advantg:
         # return combined string of input file
         return output
 
+    @check_folder_exists_for_file_path("output_filename")
     def write_advantg(self, output_filename: str | os.PathLike) -> None:
         """Write the ADVANTG input file to a text file.
 

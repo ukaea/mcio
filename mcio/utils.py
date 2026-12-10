@@ -107,7 +107,7 @@ class SerialisableFromDict:
         return class_instance
 
 
-def dict_as_string(dict: dict, level: int = 1) -> str:
+def dict_as_string(dictionary: dict, level: int = 1) -> str:
     """Return a (possibly nested) dictionary as an indented string.
 
     Parameters
@@ -122,21 +122,16 @@ def dict_as_string(dict: dict, level: int = 1) -> str:
     str
         String representation of the dictionary.
     """
-    flag_ocp = False
-
     output_string = ""
+    indent = "-" * level
 
-    for k, v in dict.items():
-        indent = "-" * level
+    for k, v in dictionary.items():
+        output_string += f"{indent} k={k}\n"
 
-        string_key = f"{indent} k={k}\n"
-        output_string += string_key
-
-        if isinstance(v, type(dict)):
-            output_string = dict_as_string(v, level=level + 1)
+        if isinstance(v, dict):
+            output_string += dict_as_string(v, level=level + 1)
         else:
-            string_val = f"{indent + indent[0]} {v}"
-            output_string += string_val
+            output_string += f"{indent + indent[0]} {v}\n"
 
     return output_string
 
